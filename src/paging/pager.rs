@@ -259,52 +259,52 @@ impl Pager {
   }
   
   pub fn allocate_page(&mut self) -> Result<u64> {
-   let head = self.header.freelist_head;
-   
-   if head != NO_PAGE {
-    let count = self.num_pages();
-    if head >= count {
-      return Err(PagerError::CorruptFreelist { page_id: head });
+    let head = self.header.freelist_head;
+    
+    if head != NO_PAGE {
+      let count = self.num_pages();
+      if head >= count {
+        return Err(PagerError::CorruptFreelist { page_id: head });
+      }
+      
+      let mut buf = [0u8; PAGE_SIZE_USIZE];
+      self.read_page(head, &mut buf)?;
+      
+      let next = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+      if next == head || (next != NO_PAGE && next >= count) {
+        return Err(PagerError::CorruptFreelist { page_id: next });
+      }
+      
+      self.header.freelist_head = next;
+      if let Err(e) = self.write_header() {
+        self.header.freelist_head = head;
+        return Err(e);
+      }
+      
+      self.write_page(head, &[0u8; PAGE_SIZE_USIZE])?;
+      return Ok(head);
     }
     
-    let mut buf = [0u8; PAGE_SIZE_USIZE];
-    self.read_page(head, &mut buf)?;
+    let page_id = self.header.page_count;
+    let old_len = self.file_len;
+    let new_len = page_id
+      .checked_add(1)
+      .and_then(|n| n.checked_mul(PAGE_SIZE))
+      .ok_or(PagerError::PageOutOfBounds { page_id, page_count: page_id })?;
     
-    let next = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-    if next != NO_PAGE && next >= count {
-      return Err(PagerError::CorruptFreelist { page_id: next });
-    }
+    self.fd.set_len(new_len)?;
+    self.file_len = new_len;
+    self.header.page_count += 1;
     
-    self.header.freelist_head = next;
     if let Err(e) = self.write_header() {
-      self.header.freelist_head = head;
+      self.header.page_count -= 1;
+      self.file_len = old_len;
+      let _ = self.fd.set_len(old_len);
       return Err(e);
     }
     
-    self.write_page(head, &[0u8; PAGE_SIZE_USIZE])?;
-    return Ok(head);
+    Ok(page_id)
   }
-   
-   let page_id = self.header.page_count;
-   let old_len = self.file_len;
-   let new_len = page_id
-     .checked_add(1)
-     .and_then(|n| n.checked_mul(PAGE_SIZE))
-     .ok_or(PagerError::PageOutOfBounds { page_id, page_count: page_id })?;
-   
-   self.fd.set_len(new_len)?;
-   self.file_len = new_len;
-  self.header.page_count += 1;
-   
-   if let Err(e) = self.write_header() {
-    self.header.page_count -= 1;
-    self.file_len = old_len;
-    let _ = self.fd.set_len(old_len);
-    return Err(e);
-  }
-   
-   Ok(page_id)
- }
   
   pub fn sync(&self) -> Result<()> {
     self.fd.sync_all()?;
@@ -365,5 +365,287 @@ impl Pager {
     }
     
     Ok(())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::{fs, path::PathBuf, sync::atomic::{AtomicU64, Ordering}};
+
+  struct TempDb(PathBuf);
+
+  impl TempDb {
+    fn new() -> Self {
+      static NEXT: AtomicU64 = AtomicU64::new(0);
+      let n = NEXT.fetch_add(1, Ordering::Relaxed);
+      let path = std::env::temp_dir().join(format!("tinydb-test-{}-{n}.db", std::process::id()));
+      let _ = fs::remove_file(&path);
+      Self(path)
+    }
+
+    fn open(&self) -> Result<Pager> {
+      Pager::open(&self.0)
+    }
+
+    fn len(&self) -> u64 {
+      fs::metadata(&self.0).unwrap().len()
+    }
+  }
+
+  impl Drop for TempDb {
+    fn drop(&mut self) {
+      let _ = fs::remove_file(&self.0);
+    }
+  }
+
+  fn page(byte: u8) -> [u8; PAGE_SIZE_USIZE] {
+    [byte; PAGE_SIZE_USIZE]
+  }
+
+  fn link(next: u64) -> [u8; PAGE_SIZE_USIZE] {
+    let mut buf = page(0);
+    buf[0..8].copy_from_slice(&next.to_le_bytes());
+    buf
+  }
+
+  fn read(pager: &mut Pager, id: u64) -> [u8; PAGE_SIZE_USIZE] {
+    let mut buf = page(0xFF);
+    pager.read_page(id, &mut buf).unwrap();
+    buf
+  }
+
+  fn with_pages(db: &TempDb, n: u64) -> Pager {
+    let mut pager = db.open().unwrap();
+    for id in 1..=n {
+      assert_eq!(pager.allocate_page().unwrap(), id);
+    }
+    pager
+  }
+
+  #[test]
+  fn header_round_trips_with_expected_layout() {
+    let mut header = DbHeader::new(7);
+    header.catalog_root = 3;
+    header.freelist_head = 5;
+    let bytes = header.to_bytes();
+
+    assert_eq!(&bytes[0..8], b"TINYDB00");
+    assert_eq!(bytes[8..12], 1u32.to_le_bytes());
+    assert_eq!(bytes[12..16], 4096u32.to_le_bytes());
+    assert_eq!(bytes[16..24], 3u64.to_le_bytes());
+    assert_eq!(bytes[24..32], 5u64.to_le_bytes());
+    assert_eq!(bytes[32..40], 7u64.to_le_bytes());
+
+    let decoded = DbHeader::from_bytes(&bytes).unwrap();
+    assert_eq!(decoded.catalog_root, 3);
+    assert_eq!(decoded.freelist_head, 5);
+    assert_eq!(decoded.page_count, 7);
+  }
+
+  #[test]
+  fn header_rejects_each_invalid_field() {
+    for offset in [0, 8, 12] {
+      let mut bytes = DbHeader::new(1).to_bytes();
+      bytes[offset] ^= 0xFF;
+      assert!(matches!(DbHeader::from_bytes(&bytes), Err(PagerError::CorruptHeader)), "offset {offset}");
+    }
+    let bytes = DbHeader::new(0).to_bytes();
+    assert!(matches!(DbHeader::from_bytes(&bytes), Err(PagerError::CorruptHeader)));
+  }
+
+  #[test]
+  fn open_initializes_new_file() {
+    let db = TempDb::new();
+    let mut pager = db.open().unwrap();
+
+    assert_eq!(db.len(), PAGE_SIZE);
+    assert_eq!(pager.len(), PAGE_SIZE);
+    assert!(!pager.is_empty());
+    assert_eq!(pager.num_pages(), 1);
+    assert_eq!(pager.header().freelist_head, NO_PAGE);
+    let page0 = read(&mut pager, 0);
+    assert_eq!(page0[..HEADER_LEN], DbHeader::new(1).to_bytes());
+    assert!(page0[HEADER_LEN..].iter().all(|&b| b == 0));
+  }
+
+  #[test]
+  fn open_rejects_partial_page() {
+    let db = TempDb::new();
+    fs::write(&db.0, [0u8; 100]).unwrap();
+    assert!(matches!(db.open(), Err(PagerError::InvalidPageSize { file_len: 100, page_size: 4096 })));
+  }
+
+  #[test]
+  fn open_rejects_garbage_header() {
+    let db = TempDb::new();
+    fs::write(&db.0, page(0xAB)).unwrap();
+    assert!(matches!(db.open(), Err(PagerError::CorruptHeader)));
+  }
+
+  #[test]
+  fn open_rejects_page_count_mismatch() {
+    let db = TempDb::new();
+    drop(db.open().unwrap());
+    let file = File::options().write(true).open(&db.0).unwrap();
+    file.set_len(2 * PAGE_SIZE).unwrap();
+    assert!(matches!(db.open(), Err(PagerError::CorruptHeader)));
+  }
+
+  #[test]
+  fn written_pages_persist_across_reopen() {
+    let db = TempDb::new();
+    {
+      let mut pager = with_pages(&db, 2);
+      pager.write_page(1, &page(0x11)).unwrap();
+      pager.write_page(2, &page(0x22)).unwrap();
+      pager.sync().unwrap();
+    }
+    let mut pager = db.open().unwrap();
+    assert_eq!(pager.num_pages(), 3);
+    assert_eq!(read(&mut pager, 1), page(0x11));
+    assert_eq!(read(&mut pager, 2), page(0x22));
+  }
+
+  #[test]
+  fn page_zero_cannot_be_written_or_freed() {
+    let db = TempDb::new();
+    let mut pager = db.open().unwrap();
+    assert!(matches!(pager.write_page(0, &page(1)), Err(PagerError::ReservedPageZero)));
+    assert!(matches!(pager.free_page(0), Err(PagerError::ReservedPageZero)));
+  }
+
+  #[test]
+  fn out_of_bounds_access_is_rejected() {
+    let db = TempDb::new();
+    let mut pager = db.open().unwrap();
+    for id in [1, u64::MAX] {
+      let mut buf = page(0);
+      assert!(matches!(pager.read_page(id, &mut buf), Err(PagerError::PageOutOfBounds { .. })));
+      assert!(matches!(pager.write_page(id, &buf), Err(PagerError::PageOutOfBounds { .. })));
+      assert!(matches!(pager.free_page(id), Err(PagerError::PageOutOfBounds { .. })));
+    }
+    assert_eq!(db.len(), PAGE_SIZE);
+  }
+
+  #[test]
+  fn allocate_extends_file_with_zeroed_pages() {
+    let db = TempDb::new();
+    let mut pager = with_pages(&db, 3);
+    assert_eq!(db.len(), 4 * PAGE_SIZE);
+    assert_eq!(pager.header().page_count, 4);
+    assert_eq!(read(&mut pager, 3), page(0));
+  }
+
+  #[test]
+  fn freed_pages_are_reused_lifo_and_zeroed() {
+    let db = TempDb::new();
+    let mut pager = with_pages(&db, 3);
+    pager.write_page(1, &page(0xAA)).unwrap();
+    pager.write_page(3, &page(0xCC)).unwrap();
+    pager.free_page(1).unwrap();
+    pager.free_page(3).unwrap();
+
+    for expected in [3, 1] {
+      assert_eq!(pager.allocate_page().unwrap(), expected);
+      assert_eq!(read(&mut pager, expected), page(0));
+    }
+    assert_eq!(pager.header().freelist_head, NO_PAGE);
+    assert_eq!(db.len(), 4 * PAGE_SIZE);
+    assert_eq!(pager.allocate_page().unwrap(), 4);
+  }
+
+  #[test]
+  fn freelist_persists_across_reopen() {
+    let db = TempDb::new();
+    {
+      let mut pager = with_pages(&db, 3);
+      pager.free_page(1).unwrap();
+      pager.free_page(2).unwrap();
+    }
+    let mut pager = db.open().unwrap();
+    assert_eq!(pager.header().freelist_head, 2);
+    assert_eq!(pager.allocate_page().unwrap(), 2);
+    assert_eq!(pager.allocate_page().unwrap(), 1);
+  }
+
+  #[test]
+  fn double_free_is_detected_anywhere_in_list() {
+    let db = TempDb::new();
+    let mut pager = with_pages(&db, 3);
+    pager.free_page(1).unwrap();
+    pager.free_page(2).unwrap();
+    for id in [1, 2] {
+      assert!(matches!(pager.free_page(id), Err(PagerError::DoubleFree { page_id }) if page_id == id));
+    }
+    assert_eq!(pager.header().freelist_head, 2);
+  }
+
+  #[test]
+  fn allocate_rejects_out_of_range_head() {
+    let db = TempDb::new();
+    let mut pager = db.open().unwrap();
+    pager.header.freelist_head = 99;
+    assert!(matches!(pager.allocate_page(), Err(PagerError::CorruptFreelist { page_id: 99 })));
+  }
+
+  #[test]
+  fn allocate_rejects_out_of_range_next() {
+    let db = TempDb::new();
+    let mut pager = with_pages(&db, 1);
+    pager.free_page(1).unwrap();
+    pager.write_page(1, &link(99)).unwrap();
+    assert!(matches!(pager.allocate_page(), Err(PagerError::CorruptFreelist { page_id: 99 })));
+    assert_eq!(pager.header().freelist_head, 1);
+  }
+
+  #[test]
+  fn free_detects_cycle() {
+    let db = TempDb::new();
+    let mut pager = with_pages(&db, 3);
+    pager.free_page(1).unwrap();
+    pager.free_page(2).unwrap();
+    pager.write_page(1, &link(2)).unwrap(); // 2 -> 1 -> 2
+    assert!(matches!(pager.free_page(3), Err(PagerError::CorruptFreelist { .. })));
+  }
+
+  #[test]
+  fn allocate_rejects_self_cycle() {
+    let db = TempDb::new();
+    let mut pager = with_pages(&db, 1);
+    pager.free_page(1).unwrap();
+    pager.write_page(1, &link(1)).unwrap();
+    assert!(matches!(pager.allocate_page(), Err(PagerError::CorruptFreelist { page_id: 1 })));
+  }
+
+  #[test]
+  fn failed_extend_is_rolled_back() {
+    let db = TempDb::new();
+    let mut pager = db.open().unwrap();
+    pager.header.version = 99;
+    assert!(pager.allocate_page().is_err());
+    assert_eq!(pager.header.page_count, 1);
+    assert_eq!(pager.len(), PAGE_SIZE);
+    assert_eq!(db.len(), PAGE_SIZE);
+  }
+
+  #[test]
+  fn failed_reuse_and_free_restore_freelist_head() {
+    let db = TempDb::new();
+    let mut pager = with_pages(&db, 2);
+    pager.free_page(1).unwrap();
+    pager.header.version = 99;
+    assert!(pager.allocate_page().is_err());
+    assert_eq!(pager.header.freelist_head, 1);
+    assert!(pager.free_page(2).is_err());
+    assert_eq!(pager.header.freelist_head, 1);
+  }
+
+  #[test]
+  fn io_error_converts_and_exposes_source() {
+    let err = PagerError::from(io::Error::other("boom"));
+    assert_eq!(err.to_string(), "I/O error: boom");
+    assert!(err.source().is_some());
+    assert!(PagerError::CorruptHeader.source().is_none());
   }
 }
