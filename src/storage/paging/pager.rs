@@ -1,7 +1,7 @@
 use std::{error::Error, fmt, fs::File, io::{self, Read, Seek, Write}, path::Path};
 
 const PAGE_SIZE: u64 = 4096;
-const PAGE_SIZE_USIZE: usize = PAGE_SIZE as usize;
+pub const PAGE_SIZE_USIZE: usize = PAGE_SIZE as usize;
 
 const HEADER_MAGIC: &[u8; 8] = b"TINYDB00";
 const HEADER_VERSION: u32 = 1;
@@ -99,14 +99,12 @@ impl DbHeader {
   }
 }
 
-#[allow(dead_code)]
 pub struct Pager {
   pub fd: File,
   pub file_len: u64,
   pub header: DbHeader,
 }
 
-#[allow(dead_code)]
 #[derive(Debug)]
 pub enum PagerError {
   Io(io::Error),
@@ -154,16 +152,15 @@ impl From<io::Error> for PagerError {
   }
 }
 
-#[allow(dead_code)]
 pub type Result<T> = std::result::Result<T, PagerError>;
 
-#[allow(dead_code)]
 impl Pager {
   pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
     let mut fd = File::options()
       .read(true)
       .write(true)
       .create(true)
+      .truncate(false)
       .open(path)?;
     
     let file_len = fd.metadata()?.len();
