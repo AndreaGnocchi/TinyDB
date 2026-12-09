@@ -13,6 +13,7 @@ const LEAF_ENTRY_OVERHEAD: usize = 2 + 2;
 const INTERNAL_HEADER: usize = 1 + 2 + 8;
 const INTERNAL_ENTRY_OVERHEAD: usize = 2 + 8;
 
+#[allow(dead_code)]
 const MIN_FILL: usize = PAGE_SIZE_USIZE / 4;
 
 #[derive(Debug)]
@@ -63,6 +64,7 @@ struct Internal {
   children: Vec<u64>,
 }
 
+#[allow(dead_code)]
 enum Node {
   Leaf(Leaf),
   Internal(Internal),
@@ -93,6 +95,7 @@ fn best_split(sizes: &[usize]) -> usize {
   best_at
 }
 
+#[allow(dead_code)]
 impl Leaf {
   fn size(&self) -> usize {
     LEAF_HEADER + self.entries.iter().map(leaf_entry_size).sum::<usize>()
@@ -126,6 +129,7 @@ fn best_promote(sizes: &[usize]) -> usize {
   best_m
 }
 
+#[allow(dead_code)]
 impl Internal {
   fn size(&self) -> usize {
     INTERNAL_HEADER + self.keys.iter().map(|k| internal_entry_size(k)).sum::<usize>()
@@ -144,4 +148,181 @@ impl Internal {
 
     (promoted, Internal { keys: right_keys, children: right_children })
   }
+}
+
+struct Reader<'a> {
+  buf: &'a [u8],
+  pos: usize,
+  page_id: u64,
+}
+
+#[allow(dead_code)]
+impl<'a> Reader<'a> {
+  fn corrupt(&self, reason: &'static str) -> BTreeError {
+    BTreeError::CorruptNode { page_id: self.page_id, reason }
+  }
+
+  fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+    let end = self.pos.checked_add(n).filter(|&e| e <= self.buf.len());
+    let Some(end) = end else {
+      return Err(self.corrupt("entry runs past end of page"));
+    };
+
+    let out = &self.buf[self.pos..end];
+    self.pos = end;
+    
+    Ok(out)
+  }
+
+  fn u16(&mut self) -> Result<u16> {
+    Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+  }
+
+  fn u64(&mut self) -> Result<u64> {
+    Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+  }
+}
+
+#[allow(dead_code)]
+fn decode_node(page_id: u64, buf: &[u8; PAGE_SIZE_USIZE]) -> Result<Node> {
+  let mut r = Reader { buf, pos: 0, page_id };
+  let kind = r.take(1)?[0];
+  let count = r.u16()? as usize;
+
+  match kind {
+    NODE_LEAF => {
+      let next = r.u64()?;
+      let remaining_entries = buf.len().saturating_sub(r.pos) / LEAF_ENTRY_OVERHEAD;
+      let cap = count.min(remaining_entries);
+      let mut entries: Vec<Entry> = Vec::with_capacity(cap);
+
+      for _ in 0..count {
+        let klen = r.u16()? as usize;
+        if klen > MAX_KEY_LEN {
+          return Err(r.corrupt("key exceeds MAX_KEY_LEN"));
+        }
+
+        let vlen = r.u16()? as usize;
+        if vlen > MAX_VALUE_LEN {
+          return Err(r.corrupt("value exceeds MAX_VALUE_LEN"));
+        }
+
+        let key = r.take(klen)?.to_vec();
+        if let Some((prev_key, _)) = entries.last() && prev_key.as_slice() >= key.as_slice() {
+          return Err(r.corrupt("leaf keys not in strictly ascending order"));
+        }
+
+        let value = r.take(vlen)?.to_vec();
+        entries.push((key, value));
+      }
+
+      Ok(Node::Leaf(Leaf { entries, next }))
+    }
+    NODE_INTERNAL => {
+      let remaining_entries = buf.len().saturating_sub(r.pos) / INTERNAL_ENTRY_OVERHEAD;
+      let cap = count.min(remaining_entries);
+      let mut keys: Vec<Vec<u8>> = Vec::with_capacity(cap);
+      let mut children = Vec::with_capacity(cap.saturating_add(1));
+      children.push(r.u64()?);
+
+      for _ in 0..count {
+        let klen = r.u16()? as usize;
+        if klen > MAX_KEY_LEN {
+          return Err(r.corrupt("internal key exceeds MAX_KEY_LEN"));
+        }
+
+        let key = r.take(klen)?.to_vec();
+        if let Some(prev_key) = keys.last() && prev_key.as_slice() >= key.as_slice() {
+          return Err(r.corrupt("internal keys not in strictly ascending order"));
+        }
+
+        keys.push(key);
+        children.push(r.u64()?);
+      }
+
+      Ok(Node::Internal(Internal { keys, children }))
+    }
+    _ => Err(r.corrupt("unknown node type")),
+  }
+}
+
+fn too_big(page_id: u64) -> BTreeError {
+  BTreeError::CorruptNode { page_id, reason: "node does not fit in a page" }
+}
+
+fn check_key(len: usize) -> Result<()> {
+  if len > MAX_KEY_LEN {
+    return Err(BTreeError::KeyTooLarge { len, max: MAX_KEY_LEN });
+  }
+  Ok(())
+}
+
+fn check_value(len: usize) -> Result<()> {
+  if len > MAX_VALUE_LEN {
+    return Err(BTreeError::ValueTooLarge { len, max: MAX_VALUE_LEN });
+  }
+  Ok(())
+}
+
+#[allow(dead_code)]
+fn encode_leaf(page_id: u64, leaf: &Leaf) -> Result<[u8; PAGE_SIZE_USIZE]> {
+  for (k, val) in &leaf.entries {
+    check_key(k.len())?;
+    check_value(val.len())?;
+  }
+  
+  if leaf.size() > PAGE_SIZE_USIZE {
+    return Err(too_big(page_id));
+  }
+  
+  let mut v = Vec::with_capacity(leaf.size());
+  v.push(NODE_LEAF);
+  v.extend_from_slice(&(leaf.entries.len() as u16).to_le_bytes());
+  v.extend_from_slice(&leaf.next.to_le_bytes());
+
+  for (k, val) in &leaf.entries {
+    v.extend_from_slice(&(k.len() as u16).to_le_bytes());
+    v.extend_from_slice(&(val.len() as u16).to_le_bytes());
+    v.extend_from_slice(k);
+    v.extend_from_slice(val);
+  }
+
+  let mut buf = [0u8; PAGE_SIZE_USIZE];
+  buf[..v.len()].copy_from_slice(&v);
+  
+  Ok(buf)
+}
+
+#[allow(dead_code)]
+fn encode_internal(page_id: u64, node: &Internal) -> Result<[u8; PAGE_SIZE_USIZE]> {
+  if node.children.len() != node.keys.len() + 1 {
+    return Err(BTreeError::CorruptNode {
+      page_id,
+      reason: "internal node child count != key count + 1",
+    });
+  }
+
+  for k in &node.keys {
+    check_key(k.len())?;
+  }
+  
+  if node.size() > PAGE_SIZE_USIZE {
+    return Err(too_big(page_id));
+  }
+
+  let mut v = Vec::with_capacity(node.size());
+  v.push(NODE_INTERNAL);
+  v.extend_from_slice(&(node.keys.len() as u16).to_le_bytes());
+  v.extend_from_slice(&node.children[0].to_le_bytes());
+
+  for (k, child) in node.keys.iter().zip(&node.children[1..]) {
+    v.extend_from_slice(&(k.len() as u16).to_le_bytes());
+    v.extend_from_slice(k);
+    v.extend_from_slice(&child.to_le_bytes());
+  }
+
+  let mut buf = [0u8; PAGE_SIZE_USIZE];
+  buf[..v.len()].copy_from_slice(&v);
+  
+  Ok(buf)
 }
