@@ -1,2 +1,2 @@
-pub mod paging;
 pub mod btree;
+pub mod paging;

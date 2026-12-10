@@ -29,9 +29,15 @@ impl fmt::Display for BTreeError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       BTreeError::Pager(e) => write!(f, "pager error: {e}"),
-      BTreeError::KeyTooLarge { len, max } => write!(f, "key of {len} bytes exceeds maximum of {max}"),
-      BTreeError::ValueTooLarge { len, max } => write!(f, "value of {len} bytes exceeds maximum of {max}"),
-      BTreeError::CorruptNode { page_id, reason } => write!(f, "corrupt node at page {page_id}: {reason}"),
+      BTreeError::KeyTooLarge { len, max } => {
+        write!(f, "key of {len} bytes exceeds maximum of {max}")
+      }
+      BTreeError::ValueTooLarge { len, max } => {
+        write!(f, "value of {len} bytes exceeds maximum of {max}")
+      }
+      BTreeError::CorruptNode { page_id, reason } => {
+        write!(f, "corrupt node at page {page_id}: {reason}")
+      }
     }
   }
 }
@@ -80,7 +86,7 @@ fn best_split(sizes: &[usize]) -> usize {
   assert!(sizes.len() >= 2);
   let total: usize = sizes.iter().sum();
   let (mut left, mut best_at, mut best_worst) = (0, 1, usize::MAX);
-  
+
   for i in 1..sizes.len() {
     left += sizes[i - 1];
     let worst = left.max(total - left);
@@ -99,13 +105,17 @@ impl Leaf {
   }
 
   fn find(&self, key: &[u8]) -> std::result::Result<usize, usize> {
-    self.entries.binary_search_by(|(k, _)| k.as_slice().cmp(key))
+    self.entries
+      .binary_search_by(|(k, _)| k.as_slice().cmp(key))
   }
 
   fn split_off_right(&mut self) -> Leaf {
     let sizes: Vec<usize> = self.entries.iter().map(leaf_entry_size).collect();
     let at = best_split(&sizes);
-    Leaf { entries: self.entries.split_off(at), next: self.next }
+    Leaf {
+      entries: self.entries.split_off(at),
+      next: self.next,
+    }
   }
 }
 
@@ -122,13 +132,18 @@ fn best_promote(sizes: &[usize]) -> usize {
       best_m = m;
     }
   }
-  
+
   best_m
 }
 
 impl Internal {
   fn size(&self) -> usize {
-    INTERNAL_HEADER + self.keys.iter().map(|k| internal_entry_size(k)).sum::<usize>()
+    INTERNAL_HEADER
+      + self
+      .keys
+      .iter()
+      .map(|k| internal_entry_size(k))
+      .sum::<usize>()
   }
 
   fn child_index(&self, key: &[u8]) -> usize {
@@ -142,7 +157,13 @@ impl Internal {
     let promoted = self.keys.pop().expect("promoted key");
     let right_children = self.children.split_off(m + 1);
 
-    (promoted, Internal { keys: right_keys, children: right_children })
+    (
+      promoted,
+      Internal {
+        keys: right_keys,
+        children: right_children,
+      },
+    )
   }
 }
 
@@ -154,7 +175,10 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
   fn corrupt(&self, reason: &'static str) -> BTreeError {
-    BTreeError::CorruptNode { page_id: self.page_id, reason }
+    BTreeError::CorruptNode {
+      page_id: self.page_id,
+      reason,
+    }
   }
 
   fn take(&mut self, n: usize) -> Result<&'a [u8]> {
@@ -165,7 +189,7 @@ impl<'a> Reader<'a> {
 
     let out = &self.buf[self.pos..end];
     self.pos = end;
-    
+
     Ok(out)
   }
 
@@ -179,7 +203,11 @@ impl<'a> Reader<'a> {
 }
 
 fn decode_node(page_id: u64, buf: &[u8; PAGE_SIZE_USIZE]) -> Result<Node> {
-  let mut r = Reader { buf, pos: 0, page_id };
+  let mut r = Reader {
+    buf,
+    pos: 0,
+    page_id,
+  };
   let kind = r.take(1)?[0];
   let count = r.u16()? as usize;
 
@@ -202,7 +230,9 @@ fn decode_node(page_id: u64, buf: &[u8; PAGE_SIZE_USIZE]) -> Result<Node> {
         }
 
         let key = r.take(klen)?.to_vec();
-        if let Some((prev_key, _)) = entries.last() && prev_key.as_slice() >= key.as_slice() {
+        if let Some((prev_key, _)) = entries.last()
+          && prev_key.as_slice() >= key.as_slice()
+        {
           return Err(r.corrupt("leaf keys not in strictly ascending order"));
         }
 
@@ -226,7 +256,9 @@ fn decode_node(page_id: u64, buf: &[u8; PAGE_SIZE_USIZE]) -> Result<Node> {
         }
 
         let key = r.take(klen)?.to_vec();
-        if let Some(prev_key) = keys.last() && prev_key.as_slice() >= key.as_slice() {
+        if let Some(prev_key) = keys.last()
+          && prev_key.as_slice() >= key.as_slice()
+        {
           return Err(r.corrupt("internal keys not in strictly ascending order"));
         }
 
@@ -241,19 +273,28 @@ fn decode_node(page_id: u64, buf: &[u8; PAGE_SIZE_USIZE]) -> Result<Node> {
 }
 
 fn too_big(page_id: u64) -> BTreeError {
-  BTreeError::CorruptNode { page_id, reason: "node does not fit in a page" }
+  BTreeError::CorruptNode {
+    page_id,
+    reason: "node does not fit in a page",
+  }
 }
 
 fn check_key(len: usize) -> Result<()> {
   if len > MAX_KEY_LEN {
-    return Err(BTreeError::KeyTooLarge { len, max: MAX_KEY_LEN });
+    return Err(BTreeError::KeyTooLarge {
+      len,
+      max: MAX_KEY_LEN,
+    });
   }
   Ok(())
 }
 
 fn check_value(len: usize) -> Result<()> {
   if len > MAX_VALUE_LEN {
-    return Err(BTreeError::ValueTooLarge { len, max: MAX_VALUE_LEN });
+    return Err(BTreeError::ValueTooLarge {
+      len,
+      max: MAX_VALUE_LEN,
+    });
   }
   Ok(())
 }
@@ -262,7 +303,7 @@ fn encode_leaf(page_id: u64, leaf: &Leaf) -> Result<[u8; PAGE_SIZE_USIZE]> {
   if leaf.size() > PAGE_SIZE_USIZE {
     return Err(too_big(page_id));
   }
-  
+
   let mut v = Vec::with_capacity(leaf.size());
   v.push(NODE_LEAF);
   v.extend_from_slice(&(leaf.entries.len() as u16).to_le_bytes());
@@ -277,7 +318,7 @@ fn encode_leaf(page_id: u64, leaf: &Leaf) -> Result<[u8; PAGE_SIZE_USIZE]> {
 
   let mut buf = [0u8; PAGE_SIZE_USIZE];
   buf[..v.len()].copy_from_slice(&v);
-  
+
   Ok(buf)
 }
 
@@ -288,7 +329,7 @@ fn encode_internal(page_id: u64, node: &Internal) -> Result<[u8; PAGE_SIZE_USIZE
       reason: "internal node child count != key count + 1",
     });
   }
-  
+
   if node.size() > PAGE_SIZE_USIZE {
     return Err(too_big(page_id));
   }
@@ -306,7 +347,7 @@ fn encode_internal(page_id: u64, node: &Internal) -> Result<[u8; PAGE_SIZE_USIZE
 
   let mut buf = [0u8; PAGE_SIZE_USIZE];
   buf[..v.len()].copy_from_slice(&v);
-  
+
   Ok(buf)
 }
 
@@ -322,18 +363,35 @@ pub struct TreeStats {
 
 pub struct BTree {
   root: u64,
-  is_catalog: bool
+  is_catalog: bool,
 }
+
+type DeleteRecReturn = Result<(Option<Vec<u8>>, bool, Option<(Vec<u8>, u64)>)>;
 
 impl BTree {
   pub fn open(root: u64) -> Self {
-    Self { root, is_catalog: false }
+    Self {
+      root,
+      is_catalog: false,
+    }
   }
 
   pub fn create(pager: &mut Pager) -> Result<Self> {
     let root = pager.allocate_page()?;
-    pager.write_page(root, &encode_leaf(root, &Leaf { entries: Vec::new(), next: NO_PAGE })?)?;
-    Ok(Self { root, is_catalog: false })
+    pager.write_page(
+      root,
+      &encode_leaf(
+        root,
+        &Leaf {
+          entries: Vec::new(),
+          next: NO_PAGE,
+        },
+      )?,
+    )?;
+    Ok(Self {
+      root,
+      is_catalog: false,
+    })
   }
 
   pub fn open_or_create_catalog(pager: &mut Pager) -> Result<Self> {
@@ -348,7 +406,10 @@ impl BTree {
       }
       Ok(tree)
     } else {
-      Ok(Self { root: pager.header.catalog_root, is_catalog: true })
+      Ok(Self {
+        root: pager.header.catalog_root,
+        is_catalog: true,
+      })
     }
   }
 
@@ -363,7 +424,7 @@ impl BTree {
     }
     Ok(())
   }
-  
+
   pub fn root(&self) -> u64 {
     self.root
   }
@@ -371,15 +432,15 @@ impl BTree {
   fn set_root(&mut self, pager: &mut Pager, new_root: u64) -> Result<()> {
     let old = self.root;
     self.root = new_root;
-    if self.is_catalog {
-      if let Err(e) = self.save_catalog_root(pager) {
-        self.root = old;
-        return Err(e);
-      }
+    if self.is_catalog
+      && let Err(e) = self.save_catalog_root(pager)
+    {
+      self.root = old;
+      return Err(e);
     }
     Ok(())
   }
-  
+
   fn read_node(pager: &mut Pager, page_id: u64) -> Result<Node> {
     let mut buf = [0u8; PAGE_SIZE_USIZE];
     pager.read_page(page_id, &mut buf)?;
@@ -409,7 +470,12 @@ impl BTree {
     }
   }
 
-  pub fn insert(&mut self, pager: &mut Pager, key: &[u8], value: &[u8]) -> Result<Option<Vec<u8>>> {
+  pub fn insert(
+    &mut self,
+    pager: &mut Pager,
+    key: &[u8],
+    value: &[u8],
+  ) -> Result<Option<Vec<u8>>> {
     check_key(key.len())?;
     check_value(value.len())?;
 
@@ -420,7 +486,10 @@ impl BTree {
       Self::write_internal(
         pager,
         new_root,
-        &Internal { keys: vec![sep], children: vec![root, right] },
+        &Internal {
+          keys: vec![sep],
+          children: vec![root, right],
+        },
       )?;
       self.set_root(pager, new_root)?;
     }
@@ -428,7 +497,12 @@ impl BTree {
     Ok(old)
   }
 
-  fn insert_rec(pager: &mut Pager, page_id: u64, key: &[u8], value: &[u8]) -> Result<InsertOutcome> {
+  fn insert_rec(
+    pager: &mut Pager,
+    page_id: u64,
+    key: &[u8],
+    value: &[u8],
+  ) -> Result<InsertOutcome> {
     match Self::read_node(pager, page_id)? {
       Node::Leaf(mut leaf) => {
         let old = match leaf.find(key) {
@@ -475,14 +549,27 @@ impl BTree {
       }
     }
   }
-  
+
   pub fn delete(&mut self, pager: &mut Pager, key: &[u8]) -> Result<Option<Vec<u8>>> {
     if key.len() > MAX_KEY_LEN {
       return Ok(None);
     }
 
     let root = self.root;
-    let (old, _) = Self::delete_rec(pager, root, key)?;
+    let (old, _, promoted) = Self::delete_rec(pager, root, key)?;
+    if let Some((promoted_key, right_page_id)) = promoted {
+      let new_root_id = pager.allocate_page()?;
+      Self::write_internal(
+        pager,
+        new_root_id,
+        &Internal {
+          keys: vec![promoted_key],
+          children: vec![root, right_page_id],
+        },
+      )?;
+      self.set_root(pager, new_root_id)?;
+    }
+
     if old.is_some() {
       self.collapse_root(pager)?;
     }
@@ -490,31 +577,47 @@ impl BTree {
     Ok(old)
   }
 
-  fn delete_rec(pager: &mut Pager, page_id: u64, key: &[u8]) -> Result<(Option<Vec<u8>>, bool)> {
+  fn delete_rec(pager: &mut Pager, page_id: u64, key: &[u8]) -> DeleteRecReturn {
     match Self::read_node(pager, page_id)? {
       Node::Leaf(mut leaf) => {
         let Ok(i) = leaf.find(key) else {
-          return Ok((None, false));
+          return Ok((None, false, None));
         };
 
         let (_, old) = leaf.entries.remove(i);
         Self::write_leaf(pager, page_id, &leaf)?;
 
-        Ok((Some(old), leaf.size() < MIN_FILL))
+        Ok((Some(old), leaf.size() < MIN_FILL, None))
       }
       Node::Internal(mut node) => {
         let idx = node.child_index(key);
-        let (old, child_underflow) = Self::delete_rec(pager, node.children[idx], key)?;
+        let (old, child_underflow, child_split) =
+          Self::delete_rec(pager, node.children[idx], key)?;
+
         if old.is_none() {
-          return Ok((None, false));
+          return Ok((None, false, None));
+        }
+
+        if let Some((promoted_key, right_page_id)) = child_split {
+          node.keys.insert(idx, promoted_key);
+          node.children.insert(idx + 1, right_page_id);
         }
 
         if child_underflow {
           Self::rebalance_child(pager, page_id, &mut node, idx)?;
-          Self::write_internal(pager, page_id, &node)?;
         }
 
-        Ok((old, node.size() < MIN_FILL))
+        if node.size() <= PAGE_SIZE_USIZE {
+          Self::write_internal(pager, page_id, &node)?;
+          return Ok((old, node.size() < MIN_FILL, None));
+        }
+
+        let new_id = pager.allocate_page()?;
+        let (promoted, right) = node.split();
+        Self::write_internal(pager, new_id, &right)?;
+        Self::write_internal(pager, page_id, &node)?;
+
+        Ok((old, node.size() < MIN_FILL, Some((promoted, new_id))))
       }
     }
   }
@@ -532,10 +635,17 @@ impl BTree {
       });
     }
 
-    let li = if idx + 1 < parent.children.len() { idx } else { idx - 1 };
+    let li = if idx + 1 < parent.children.len() {
+      idx
+    } else {
+      idx - 1
+    };
     let (left_id, right_id) = (parent.children[li], parent.children[li + 1]);
 
-    match (Self::read_node(pager, left_id)?, Self::read_node(pager, right_id)?) {
+    match (
+      Self::read_node(pager, left_id)?,
+      Self::read_node(pager, right_id)?,
+    ) {
       (Node::Leaf(mut left), Node::Leaf(right)) => {
         left.next = right.next;
         left.entries.extend(right.entries);
@@ -648,7 +758,10 @@ impl BTree {
 
       hops += 1;
       if hops > pager.num_pages() {
-        return Err(BTreeError::CorruptNode { page_id: next, reason: "leaf chain has a cycle" });
+        return Err(BTreeError::CorruptNode {
+          page_id: next,
+          reason: "leaf chain has a cycle",
+        });
       }
       cur = match Self::read_node(pager, next)? {
         Node::Leaf(leaf) => leaf,
@@ -706,7 +819,9 @@ impl BTree {
 
           match w.leaf_depth {
             None => w.leaf_depth = Some(depth),
-            Some(d) if d != depth => return Err(bad(page_id, "leaves at different depths")),
+            Some(d) if d != depth => {
+              return Err(bad(page_id, "leaves at different depths"));
+            }
             _ => {}
           }
 
@@ -731,8 +846,16 @@ impl BTree {
 
           w.stats.internal_nodes += 1;
           for (i, &child) in node.children.iter().enumerate() {
-            let child_lo = if i == 0 { lo } else { Some(node.keys[i - 1].as_slice()) };
-            let child_hi = if i == node.keys.len() { hi } else { Some(node.keys[i].as_slice()) };
+            let child_lo = if i == 0 {
+              lo
+            } else {
+              Some(node.keys[i - 1].as_slice())
+            };
+            let child_hi = if i == node.keys.len() {
+              hi
+            } else {
+              Some(node.keys[i].as_slice())
+            };
             walk(pager, child, child_lo, child_hi, depth + 1, false, w)?;
           }
         }
@@ -744,7 +867,12 @@ impl BTree {
     let mut w = Walk {
       leaf_depth: None,
       leaves: Vec::new(),
-      stats: TreeStats { depth: 0, internal_nodes: 0, leaf_nodes: 0, entries: 0 },
+      stats: TreeStats {
+        depth: 0,
+        internal_nodes: 0,
+        leaf_nodes: 0,
+        entries: 0,
+      },
     };
     let root = self.root;
     walk(pager, root, None, None, 1, true, &mut w)?;
@@ -755,7 +883,9 @@ impl BTree {
       }
     }
 
-    if let Some(&(last, next)) = w.leaves.last() && next != NO_PAGE {
+    if let Some(&(last, next)) = w.leaves.last()
+      && next != NO_PAGE
+    {
       return Err(bad(last, "last leaf has a next pointer"));
     }
 

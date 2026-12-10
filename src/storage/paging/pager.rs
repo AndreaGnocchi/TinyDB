@@ -1,4 +1,10 @@
-use std::{error::Error, fmt, fs::File, io::{self, Read, Seek, Write}, path::Path};
+use std::{
+  error::Error,
+  fmt,
+  fs::File,
+  io::{self, Read, Seek, Write},
+  path::Path,
+};
 
 const PAGE_SIZE: u64 = 4096;
 pub const PAGE_SIZE_USIZE: usize = PAGE_SIZE as usize;
@@ -8,7 +14,7 @@ const HEADER_VERSION: u32 = 1;
 const HEADER_LEN: usize = 8 + 4 + 4 + 8 + 8 + 8; // 40 bytes
 pub const NO_PAGE: u64 = 0;
 
-/*  
+/*
  *  0         4         8
  *  +---------+---------+
  *  |       magic       |
@@ -23,7 +29,6 @@ pub const NO_PAGE: u64 = 0;
  *  +---------+---------+
  *  0         4         8
  */
-
 
 pub struct DbHeader {
   pub magic: [u8; 8],     // 00..08 (8 bytes)
@@ -57,24 +62,24 @@ impl DbHeader {
 
     out
   }
-  
+
   pub fn from_bytes(buf: &[u8; HEADER_LEN]) -> Result<Self> {
     let mut magic = [0u8; 8];
     magic.copy_from_slice(&buf[0..8]);
 
     let version = u32::from_le_bytes(buf[8..12].try_into().unwrap());
     let page_size = u32::from_le_bytes(buf[12..16].try_into().unwrap());
-    let catalog_root  = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+    let catalog_root = u64::from_le_bytes(buf[16..24].try_into().unwrap());
     let freelist_head = u64::from_le_bytes(buf[24..32].try_into().unwrap());
     let page_count = u64::from_le_bytes(buf[32..40].try_into().unwrap());
-    
+
     let header = Self {
       magic,
       version,
       page_size,
       catalog_root,
       freelist_head,
-      page_count, 
+      page_count,
     };
 
     header.validate()?;
@@ -94,7 +99,7 @@ impl DbHeader {
     if self.page_count == 0 {
       return Err(PagerError::CorruptHeader);
     }
-    
+
     Ok(())
   }
 }
@@ -113,18 +118,30 @@ pub enum PagerError {
   CorruptHeader,
   ReservedPageZero,
   CorruptFreelist { page_id: u64 },
-  DoubleFree { page_id: u64 }
+  DoubleFree { page_id: u64 },
 }
 
 impl fmt::Display for PagerError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       PagerError::Io(error) => write!(f, "I/O error: {error}"),
-      PagerError::PageOutOfBounds { page_id, page_count } => {
-        write!(f, "page {page_id} out of bounds (total pages: {page_count})")
+      PagerError::PageOutOfBounds {
+        page_id,
+        page_count,
+      } => {
+        write!(
+          f,
+          "page {page_id} out of bounds (total pages: {page_count})"
+        )
       }
-      PagerError::InvalidPageSize { file_len, page_size } => {
-        write!(f, "file length {file_len} is not a multiple of page size {page_size}")
+      PagerError::InvalidPageSize {
+        file_len,
+        page_size,
+      } => {
+        write!(
+          f,
+          "file length {file_len} is not a multiple of page size {page_size}"
+        )
       }
       PagerError::CorruptHeader => write!(f, "corrupt pager header"),
       PagerError::ReservedPageZero => write!(f, "page 0 is reserved"),
@@ -135,7 +152,7 @@ impl fmt::Display for PagerError {
         write!(f, "double free: page {page_id} is already in freelist")
       }
     }
-  }  
+  }
 }
 impl Error for PagerError {
   fn source(&self) -> Option<&(dyn Error + 'static)> {
@@ -162,11 +179,12 @@ impl Pager {
       .create(true)
       .truncate(false)
       .open(path)?;
-    
+
     let file_len = fd.metadata()?.len();
     if file_len % PAGE_SIZE != 0 {
-      return Err(PagerError::InvalidPageSize{
-        file_len, page_size: PAGE_SIZE
+      return Err(PagerError::InvalidPageSize {
+        file_len,
+        page_size: PAGE_SIZE,
       });
     }
 
@@ -177,7 +195,7 @@ impl Pager {
 
       fd.seek(io::SeekFrom::Start(0))?;
       fd.write_all(&page0)?;
-      
+
       return Ok(Self {
         fd,
         file_len: PAGE_SIZE,
@@ -199,8 +217,12 @@ impl Pager {
     if header.page_count != actual_pages {
       return Err(PagerError::CorruptHeader);
     }
-    
-    Ok(Self { fd, file_len, header })
+
+    Ok(Self {
+      fd,
+      file_len,
+      header,
+    })
   }
 
   pub fn num_pages(&self) -> u64 {
@@ -210,9 +232,12 @@ impl Pager {
   fn check_page_id(&self, page_id: u64) -> Result<()> {
     let page_count = self.num_pages();
     if page_id >= page_count {
-      return Err(PagerError::PageOutOfBounds{ page_id, page_count });
+      return Err(PagerError::PageOutOfBounds {
+        page_id,
+        page_count,
+      });
     }
-    
+
     Ok(())
   }
 
@@ -233,13 +258,13 @@ impl Pager {
         page_count: self.num_pages(),
       })
   }
-  
+
   pub fn read_page(&mut self, page_id: u64, buf: &mut [u8; PAGE_SIZE_USIZE]) -> Result<()> {
     let offset = self.page_offset(page_id)?;
-    
+
     self.fd.seek(io::SeekFrom::Start(offset))?;
     self.fd.read_exact(buf)?;
-    
+
     Ok(())
   }
 
@@ -248,64 +273,67 @@ impl Pager {
       return Err(PagerError::ReservedPageZero);
     }
     let offset = self.page_offset(page_id)?;
-    
+
     self.fd.seek(io::SeekFrom::Start(offset))?;
     self.fd.write_all(buf)?;
-    
+
     Ok(())
   }
-  
+
   pub fn allocate_page(&mut self) -> Result<u64> {
     let head = self.header.freelist_head;
-    
+
     if head != NO_PAGE {
       let count = self.num_pages();
       if head >= count {
         return Err(PagerError::CorruptFreelist { page_id: head });
       }
-      
+
       let mut buf = [0u8; PAGE_SIZE_USIZE];
       self.read_page(head, &mut buf)?;
-      
+
       let next = u64::from_le_bytes(buf[0..8].try_into().unwrap());
       if next == head || (next != NO_PAGE && next >= count) {
         return Err(PagerError::CorruptFreelist { page_id: next });
       }
-      
+
       self.header.freelist_head = next;
       if let Err(e) = self.write_header() {
         self.header.freelist_head = head;
         return Err(e);
       }
-      
+
       self.write_page(head, &[0u8; PAGE_SIZE_USIZE])?;
       return Ok(head);
     }
-    
+
     let page_id = self.header.page_count;
     let old_len = self.file_len;
     let new_len = page_id
       .checked_add(1)
       .and_then(|n| n.checked_mul(PAGE_SIZE))
-      .ok_or(PagerError::PageOutOfBounds { page_id, page_count: page_id })?;
-    
+      .ok_or(PagerError::PageOutOfBounds {
+        page_id,
+        page_count: page_id,
+      })?;
+
     self.fd.set_len(new_len)?;
     self.file_len = new_len;
     self.header.page_count += 1;
-    
+
     if let Err(e) = self.write_header() {
       self.header.page_count -= 1;
       self.file_len = old_len;
       let _ = self.fd.set_len(old_len);
       return Err(e);
     }
-    
+
     Ok(page_id)
   }
-  
+
   pub fn sync(&self) -> Result<()> {
     self.fd.sync_all()?;
-    
+
     Ok(())
   }
 
@@ -319,10 +347,10 @@ impl Pager {
       return Err(PagerError::CorruptHeader);
     }
     self.header.validate()?;
-    
+
     self.fd.seek(io::SeekFrom::Start(0))?;
     self.fd.write_all(&self.header.to_bytes())?;
-    
+
     Ok(())
   }
 
@@ -360,7 +388,7 @@ impl Pager {
       self.header.freelist_head = old_head;
       return Err(e);
     }
-    
+
     Ok(())
   }
 }
@@ -368,7 +396,11 @@ impl Pager {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use std::{fs, path::PathBuf, sync::atomic::{AtomicU64, Ordering}};
+  use std::{
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+  };
 
   struct TempDb(PathBuf);
 
@@ -376,7 +408,8 @@ mod tests {
     fn new() -> Self {
       static NEXT: AtomicU64 = AtomicU64::new(0);
       let n = NEXT.fetch_add(1, Ordering::Relaxed);
-      let path = std::env::temp_dir().join(format!("tinydb-test-{}-{n}.db", std::process::id()));
+      let path =
+        std::env::temp_dir().join(format!("tinydb-test-{}-{n}.db", std::process::id()));
       let _ = fs::remove_file(&path);
       Self(path)
     }
@@ -445,10 +478,16 @@ mod tests {
     for offset in [0, 8, 12] {
       let mut bytes = DbHeader::new(1).to_bytes();
       bytes[offset] ^= 0xFF;
-      assert!(matches!(DbHeader::from_bytes(&bytes), Err(PagerError::CorruptHeader)), "offset {offset}");
+      assert!(
+        matches!(DbHeader::from_bytes(&bytes), Err(PagerError::CorruptHeader)),
+        "offset {offset}"
+      );
     }
     let bytes = DbHeader::new(0).to_bytes();
-    assert!(matches!(DbHeader::from_bytes(&bytes), Err(PagerError::CorruptHeader)));
+    assert!(matches!(
+      DbHeader::from_bytes(&bytes),
+      Err(PagerError::CorruptHeader)
+    ));
   }
 
   #[test]
@@ -470,7 +509,13 @@ mod tests {
   fn open_rejects_partial_page() {
     let db = TempDb::new();
     fs::write(&db.0, [0u8; 100]).unwrap();
-    assert!(matches!(db.open(), Err(PagerError::InvalidPageSize { file_len: 100, page_size: 4096 })));
+    assert!(matches!(
+      db.open(),
+      Err(PagerError::InvalidPageSize {
+        file_len: 100,
+        page_size: 4096
+      })
+    ));
   }
 
   #[test]
@@ -508,8 +553,14 @@ mod tests {
   fn page_zero_cannot_be_written_or_freed() {
     let db = TempDb::new();
     let mut pager = db.open().unwrap();
-    assert!(matches!(pager.write_page(0, &page(1)), Err(PagerError::ReservedPageZero)));
-    assert!(matches!(pager.free_page(0), Err(PagerError::ReservedPageZero)));
+    assert!(matches!(
+      pager.write_page(0, &page(1)),
+      Err(PagerError::ReservedPageZero)
+    ));
+    assert!(matches!(
+      pager.free_page(0),
+      Err(PagerError::ReservedPageZero)
+    ));
   }
 
   #[test]
@@ -518,9 +569,18 @@ mod tests {
     let mut pager = db.open().unwrap();
     for id in [1, u64::MAX] {
       let mut buf = page(0);
-      assert!(matches!(pager.read_page(id, &mut buf), Err(PagerError::PageOutOfBounds { .. })));
-      assert!(matches!(pager.write_page(id, &buf), Err(PagerError::PageOutOfBounds { .. })));
-      assert!(matches!(pager.free_page(id), Err(PagerError::PageOutOfBounds { .. })));
+      assert!(matches!(
+        pager.read_page(id, &mut buf),
+        Err(PagerError::PageOutOfBounds { .. })
+      ));
+      assert!(matches!(
+        pager.write_page(id, &buf),
+        Err(PagerError::PageOutOfBounds { .. })
+      ));
+      assert!(matches!(
+        pager.free_page(id),
+        Err(PagerError::PageOutOfBounds { .. })
+      ));
     }
     assert_eq!(db.len(), PAGE_SIZE);
   }
@@ -573,7 +633,9 @@ mod tests {
     pager.free_page(1).unwrap();
     pager.free_page(2).unwrap();
     for id in [1, 2] {
-      assert!(matches!(pager.free_page(id), Err(PagerError::DoubleFree { page_id }) if page_id == id));
+      assert!(
+        matches!(pager.free_page(id), Err(PagerError::DoubleFree { page_id }) if page_id == id)
+      );
     }
     assert_eq!(pager.header().freelist_head, 2);
   }
@@ -583,7 +645,10 @@ mod tests {
     let db = TempDb::new();
     let mut pager = db.open().unwrap();
     pager.header.freelist_head = 99;
-    assert!(matches!(pager.allocate_page(), Err(PagerError::CorruptFreelist { page_id: 99 })));
+    assert!(matches!(
+      pager.allocate_page(),
+      Err(PagerError::CorruptFreelist { page_id: 99 })
+    ));
   }
 
   #[test]
@@ -592,7 +657,10 @@ mod tests {
     let mut pager = with_pages(&db, 1);
     pager.free_page(1).unwrap();
     pager.write_page(1, &link(99)).unwrap();
-    assert!(matches!(pager.allocate_page(), Err(PagerError::CorruptFreelist { page_id: 99 })));
+    assert!(matches!(
+      pager.allocate_page(),
+      Err(PagerError::CorruptFreelist { page_id: 99 })
+    ));
     assert_eq!(pager.header().freelist_head, 1);
   }
 
@@ -603,7 +671,10 @@ mod tests {
     pager.free_page(1).unwrap();
     pager.free_page(2).unwrap();
     pager.write_page(1, &link(2)).unwrap(); // 2 -> 1 -> 2
-    assert!(matches!(pager.free_page(3), Err(PagerError::CorruptFreelist { .. })));
+    assert!(matches!(
+      pager.free_page(3),
+      Err(PagerError::CorruptFreelist { .. })
+    ));
   }
 
   #[test]
@@ -612,7 +683,10 @@ mod tests {
     let mut pager = with_pages(&db, 1);
     pager.free_page(1).unwrap();
     pager.write_page(1, &link(1)).unwrap();
-    assert!(matches!(pager.allocate_page(), Err(PagerError::CorruptFreelist { page_id: 1 })));
+    assert!(matches!(
+      pager.allocate_page(),
+      Err(PagerError::CorruptFreelist { page_id: 1 })
+    ));
   }
 
   #[test]
