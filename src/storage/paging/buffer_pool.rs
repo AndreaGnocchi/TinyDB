@@ -50,15 +50,15 @@ pub struct Frame {
 }
 
 impl Default for Frame {
-    fn default() -> Self {
-      Self {
-        page_id: NO_PAGE,
-        data: [0u8; PAGE_SIZE_USIZE],
-        pin_count: 0,
-        dirty: false,
-        referenced: false,
-      }
+  fn default() -> Self {
+    Self {
+      page_id: NO_PAGE,
+      data: [0u8; PAGE_SIZE_USIZE],
+      pin_count: 0,
+      dirty: false,
+      referenced: false,
     }
+  }
 }
 
 pub struct BufferPool {
@@ -341,5 +341,598 @@ impl BufferPool {
     self.unpin_page(id, false)?;
     
     Ok(id)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::{collections::BTreeMap, path::PathBuf, sync::atomic::{AtomicU64, Ordering}};
+  
+  use super::*;
+  
+  struct TempDb(PathBuf);
+  
+  impl TempDb {
+    fn new() -> Self {
+      static NEXT: AtomicU64 = AtomicU64::new(0);
+      let n = NEXT.fetch_add(1, Ordering::Relaxed);
+      let path =
+        std::env::temp_dir().join(format!("pool-test-{}-{n}.db", std::process::id()));
+      let _ = std::fs::remove_file(&path);
+      Self(path)
+    }
+    
+    fn pool(&self, frames: usize) -> BufferPool {
+      BufferPool::new(Pager::open(&self.0).unwrap(), frames)
+    }
+  }
+  
+  impl Drop for TempDb {
+    fn drop(&mut self) {
+      let _ = std::fs::remove_file(&self.0);
+    }
+  }
+  
+  fn page(byte: u8) -> [u8; PAGE_SIZE_USIZE] {
+    [byte; PAGE_SIZE_USIZE]
+  }
+  
+  fn is_filled(buf: &[u8; PAGE_SIZE_USIZE], byte: u8) -> bool {
+    buf.iter().all(|&b| b == byte)
+  }
+  
+  fn read(pool: &mut BufferPool, id: u64) -> [u8; PAGE_SIZE_USIZE] {
+    let mut buf = page(0);
+    pool.read_page(id, &mut buf).unwrap();
+    buf
+  }
+  
+  fn on_disk(pool: &mut BufferPool, id: u64) -> [u8; PAGE_SIZE_USIZE] {
+    let mut buf = page(0);
+    pool.pager.read_page(id, &mut buf).unwrap();
+    buf
+  }
+  
+  fn new_filled(pool: &mut BufferPool, byte: u8) -> u64 {
+    let id = pool.allocate_page().unwrap();
+    pool.write_page(id, &page(byte)).unwrap();
+    id
+  }
+  
+  fn frame_of(pool: &BufferPool, id: u64) -> &Frame {
+    &pool.frames[pool.page_table[&id]]
+  }
+  
+  fn assert_consistent(pool: &BufferPool) {
+    for (&pid, &idx) in &pool.page_table {
+      assert_eq!(pool.frames[idx].page_id, pid, "page table points at wrong frame");
+    }
+    for &idx in &pool.free_list {
+      let f = &pool.frames[idx];
+      assert_eq!(f.page_id, NO_PAGE, "free frame still owns a page");
+      assert_eq!(f.pin_count, 0, "free frame is pinned");
+      assert!(!f.dirty, "free frame is dirty");
+    }
+    let resident = pool.frames.iter().filter(|f| f.page_id != NO_PAGE).count();
+    assert_eq!(resident, pool.page_table.len(), "resident frames != page table size");
+    assert_eq!(
+      pool.free_list.len() + pool.page_table.len(),
+      pool.frames.len(),
+      "a frame is lost or counted twice"
+    );
+  }
+  
+  struct Rng(u64);
+  
+  impl Rng {
+    fn next(&mut self) -> u64 {
+      self.0 ^= self.0 << 13;
+      self.0 ^= self.0 >> 7;
+      self.0 ^= self.0 << 17;
+      self.0
+    }
+    
+    fn below(&mut self, n: usize) -> usize {
+      (self.next() % n as u64) as usize
+    }
+  }
+  
+  #[test]
+  fn new_pool_starts_empty() {
+    let db = TempDb::new();
+    let pool = db.pool(3);
+    assert_eq!(pool.frames.len(), 3);
+    assert_eq!(pool.free_list.len(), 3);
+    assert!(pool.page_table.is_empty());
+    assert_consistent(&pool);
+  }
+  
+  #[test]
+  #[should_panic]
+  fn zero_capacity_is_rejected() {
+    let db = TempDb::new();
+    let _ = db.pool(0);
+  }
+  
+  #[test]
+  fn write_then_read_round_trips() {
+    let db = TempDb::new();
+    let mut pool = db.pool(4);
+    let id = pool.allocate_page().unwrap();
+    pool.write_page(id, &page(0xAB)).unwrap();
+    assert!(is_filled(&read(&mut pool, id), 0xAB));
+    assert_consistent(&pool);
+  }
+  
+  #[test]
+  fn read_leaves_nothing_pinned() {
+    let db = TempDb::new();
+    let mut pool = db.pool(4);
+    let id = new_filled(&mut pool, 1);
+    read(&mut pool, id);
+    assert_eq!(frame_of(&pool, id).pin_count, 0);
+    assert!(frame_of(&pool, id).referenced);
+  }
+  
+  #[test]
+  fn writes_are_deferred_until_flush() {
+    let db = TempDb::new();
+    let mut pool = db.pool(4);
+    let id = pool.allocate_page().unwrap();
+    pool.write_page(id, &page(7)).unwrap();
+    
+    assert!(frame_of(&pool, id).dirty);
+    assert_eq!(frame_of(&pool, id).pin_count, 0);
+    assert!(is_filled(&on_disk(&mut pool, id), 0), "write reached disk too early");
+    
+    pool.flush_page(id).unwrap();
+    assert!(!frame_of(&pool, id).dirty);
+    assert!(is_filled(&on_disk(&mut pool, id), 7));
+  }
+  
+  #[test]
+  fn fetch_pins_once_per_call() {
+    let db = TempDb::new();
+    let mut pool = db.pool(4);
+    let id = pool.allocate_page().unwrap();
+    
+    let a = pool.fetch_page(id).unwrap();
+    let b = pool.fetch_page(id).unwrap();
+    assert_eq!(a, b);
+    assert_eq!(pool.frames[a].pin_count, 2);
+    
+    pool.unpin_page(id, false).unwrap();
+    pool.unpin_page(id, false).unwrap();
+    assert_eq!(pool.frames[a].pin_count, 0);
+    assert!(matches!(
+      pool.unpin_page(id, false),
+      Err(PoolError::NotPinned { page_id }) if page_id == id
+    ));
+  }
+  
+  #[test]
+  fn unpinning_an_uncached_page_fails() {
+    let db = TempDb::new();
+    let mut pool = db.pool(4);
+    assert!(matches!(
+      pool.unpin_page(5, false),
+      Err(PoolError::NotResident { page_id: 5 })
+    ));
+  }
+  
+  #[test]
+  fn dirty_flag_is_sticky() {
+    let db = TempDb::new();
+    let mut pool = db.pool(4);
+    let id = pool.allocate_page().unwrap();
+    
+    pool.fetch_page(id).unwrap();
+    pool.unpin_page(id, true).unwrap();
+    assert!(frame_of(&pool, id).dirty);
+    
+    pool.fetch_page(id).unwrap();
+    pool.unpin_page(id, false).unwrap();
+    assert!(frame_of(&pool, id).dirty, "a clean unpin must not clear dirty");
+  }
+  
+  #[test]
+  fn invalid_page_ids_are_rejected() {
+    let db = TempDb::new();
+    let mut pool = db.pool(4);
+    let past = pool.num_pages();
+    let mut buf = page(0);
+    
+    assert!(matches!(
+      pool.read_page(NO_PAGE, &mut buf),
+      Err(PoolError::Pager(PagerError::ReservedPageZero))
+    ));
+    assert!(matches!(
+      pool.read_page(past, &mut buf),
+      Err(PoolError::Pager(PagerError::PageOutOfBounds { page_id, page_count }))
+        if page_id == past && page_count == past
+    ));
+    assert!(matches!(
+      pool.write_page(NO_PAGE, &buf),
+      Err(PoolError::Pager(PagerError::ReservedPageZero))
+    ));
+    assert!(matches!(
+      pool.write_page(past, &buf),
+      Err(PoolError::Pager(PagerError::PageOutOfBounds { .. }))
+    ));
+    assert!(matches!(
+      pool.free_page(NO_PAGE),
+      Err(PoolError::Pager(PagerError::ReservedPageZero))
+    ));
+    assert!(matches!(
+      pool.free_page(past),
+      Err(PoolError::Pager(PagerError::PageOutOfBounds { .. }))
+    ));
+    
+    assert!(pool.page_table.is_empty());
+    assert_consistent(&pool);
+  }
+  
+  #[test]
+  fn eviction_writes_dirty_pages_back() {
+    let db = TempDb::new();
+    let mut pool = db.pool(2);
+    let ids: Vec<u64> = (0..6u8).map(|b| new_filled(&mut pool, b + 1)).collect();
+    
+    assert!(pool.page_table.len() <= 2);
+    assert_consistent(&pool);
+    
+    let mut evicted = 0;
+    for (n, &id) in ids.iter().enumerate() {
+      if !pool.page_table.contains_key(&id) {
+        evicted += 1;
+        assert!(is_filled(&on_disk(&mut pool, id), n as u8 + 1), "page {id} lost on eviction");
+      }
+    }
+    assert!(evicted >= 4);
+    
+    for (n, &id) in ids.iter().enumerate() {
+      assert!(is_filled(&read(&mut pool, id), n as u8 + 1));
+    }
+    assert_consistent(&pool);
+  }
+  
+  #[test]
+  fn clock_skips_referenced_frames_and_clears_their_bit() {
+    let db = TempDb::new();
+    let mut pool = db.pool(3);
+    let p1 = pool.allocate_page().unwrap();
+    let p2 = pool.allocate_page().unwrap();
+    let p3 = pool.allocate_page().unwrap();
+    
+    let (i1, i2, i3) = (pool.page_table[&p1], pool.page_table[&p2], pool.page_table[&p3]);
+    pool.frames[i1].referenced = true;
+    pool.frames[i2].referenced = false;
+    pool.frames[i3].referenced = true;
+    pool.clock_hand = i1;
+    
+    let p4 = pool.allocate_page().unwrap();
+    
+    assert!(!pool.page_table.contains_key(&p2), "unreferenced page should be the victim");
+    assert!(pool.page_table.contains_key(&p1));
+    assert!(pool.page_table.contains_key(&p3));
+    assert_eq!(pool.page_table[&p4], i2);
+    assert!(!pool.frames[i1].referenced, "second chance should clear the bit");
+    assert!(pool.frames[i3].referenced, "frame past the victim must be untouched");
+    assert_consistent(&pool);
+  }
+  
+  #[test]
+  fn pinned_pages_block_eviction_until_released() {
+    let db = TempDb::new();
+    let mut pool = db.pool(2);
+    let a = pool.allocate_page().unwrap();
+    let b = pool.allocate_page().unwrap();
+    let c = pool.allocate_page().unwrap();
+    
+    pool.fetch_page(a).unwrap();
+    pool.fetch_page(b).unwrap();
+    let pages = pool.num_pages();
+    
+    assert!(matches!(pool.fetch_page(c), Err(PoolError::PoolExhausted)));
+    assert!(matches!(pool.new_page(), Err(PoolError::PoolExhausted)));
+    assert!(matches!(pool.write_page(c, &page(1)), Err(PoolError::PoolExhausted)));
+    assert_eq!(pool.num_pages(), pages, "failed new_page must not allocate");
+    assert_consistent(&pool);
+    
+    pool.unpin_page(a, false).unwrap();
+    pool.fetch_page(c).unwrap();
+    assert!(!pool.page_table.contains_key(&a), "unpinned page should be evicted");
+    assert!(pool.page_table.contains_key(&b), "pinned page must stay");
+    assert_consistent(&pool);
+  }
+  
+  #[test]
+  fn new_page_is_zeroed_pinned_and_clean() {
+    let db = TempDb::new();
+    let mut pool = db.pool(4);
+    let (id, i) = pool.new_page().unwrap();
+    
+    assert_eq!(id, pool.num_pages() - 1);
+    let f = &pool.frames[i];
+    assert_eq!(f.page_id, id);
+    assert_eq!(f.pin_count, 1);
+    assert!(!f.dirty);
+    assert!(is_filled(&f.data, 0));
+    
+    pool.unpin_page(id, false).unwrap();
+  }
+  
+  #[test]
+  fn new_page_clears_a_recycled_frame() {
+    let db = TempDb::new();
+    let mut pool = db.pool(1);
+    new_filled(&mut pool, 0xFF);
+    
+    let (id, i) = pool.new_page().unwrap();
+    assert!(is_filled(&pool.frames[i].data, 0), "old page contents leaked into new page");
+    pool.unpin_page(id, false).unwrap();
+    assert_consistent(&pool);
+  }
+  
+  #[test]
+  fn allocate_page_returns_it_unpinned() {
+    let db = TempDb::new();
+    let mut pool = db.pool(4);
+    let id = pool.allocate_page().unwrap();
+    assert_eq!(frame_of(&pool, id).pin_count, 0);
+    assert!(!frame_of(&pool, id).dirty);
+  }
+  
+  #[test]
+  fn freed_page_leaves_the_cache_and_comes_back_zeroed() {
+    let db = TempDb::new();
+    let mut pool = db.pool(4);
+    let id = new_filled(&mut pool, 9);
+    
+    pool.free_page(id).unwrap();
+    assert!(!pool.page_table.contains_key(&id));
+    assert_eq!(pool.header().freelist_head, id);
+    assert_consistent(&pool);
+    
+    let again = pool.allocate_page().unwrap();
+    assert_eq!(again, id, "freelist should hand the page back");
+    assert!(is_filled(&read(&mut pool, again), 0), "stale data survived free + allocate");
+    
+    pool.flush_all().unwrap();
+    assert!(is_filled(&on_disk(&mut pool, again), 0));
+  }
+  
+  #[test]
+  fn freeing_a_pinned_page_is_refused() {
+    let db = TempDb::new();
+    let mut pool = db.pool(4);
+    let id = new_filled(&mut pool, 7);
+    pool.fetch_page(id).unwrap();
+    
+    assert!(matches!(
+      pool.free_page(id),
+      Err(PoolError::PagePinned { page_id }) if page_id == id
+    ));
+    assert!(pool.page_table.contains_key(&id));
+    assert_eq!(pool.header().freelist_head, NO_PAGE);
+  }
+  
+  #[test]
+  fn failed_free_keeps_the_cached_copy_dirty() {
+    let db = TempDb::new();
+    let mut pool = db.pool(4);
+    let id = new_filled(&mut pool, 1);
+    pool.free_page(id).unwrap();
+    
+    pool.write_page(id, &page(2)).unwrap();
+    assert!(matches!(
+      pool.free_page(id),
+      Err(PoolError::Pager(PagerError::DoubleFree { page_id })) if page_id == id
+    ));
+    assert!(frame_of(&pool, id).dirty);
+    assert!(is_filled(&read(&mut pool, id), 2));
+    assert_consistent(&pool);
+  }
+  
+  #[test]
+  fn reallocation_drops_a_stale_cached_copy() {
+    let db = TempDb::new();
+    let mut pool = db.pool(4);
+    let id = new_filled(&mut pool, 5);
+    pool.free_page(id).unwrap();
+    
+    pool.fetch_page(id).unwrap();
+    pool.unpin_page(id, false).unwrap();
+    assert!(pool.page_table.contains_key(&id));
+    
+    let again = pool.allocate_page().unwrap();
+    assert_eq!(again, id);
+    assert!(is_filled(&read(&mut pool, id), 0));
+    assert_consistent(&pool);
+  }
+  
+  #[test]
+  fn reallocating_a_pinned_stale_page_fails_cleanly() {
+    let db = TempDb::new();
+    let mut pool = db.pool(4);
+    let id = new_filled(&mut pool, 5);
+    pool.free_page(id).unwrap();
+    pool.fetch_page(id).unwrap(); // stays pinned
+    
+    assert!(matches!(
+      pool.allocate_page(),
+      Err(PoolError::PagePinned { page_id }) if page_id == id
+    ));
+    assert_consistent(&pool);
+  }
+  
+  #[test]
+  fn flush_page_requires_residency() {
+    let db = TempDb::new();
+    let mut pool = db.pool(4);
+    assert!(matches!(
+      pool.flush_page(1),
+      Err(PoolError::NotResident { page_id: 1 })
+    ));
+  }
+  
+  #[test]
+  fn flush_all_writes_every_dirty_page() {
+    let db = TempDb::new();
+    let mut pool = db.pool(8);
+    let ids: Vec<u64> = (1..=5u8).map(|b| new_filled(&mut pool, b)).collect();
+    assert!(pool.frames.iter().any(|f| f.dirty));
+    
+    pool.flush_all().unwrap();
+    
+    assert!(pool.frames.iter().all(|f| !f.dirty));
+    for (n, &id) in ids.iter().enumerate() {
+      assert!(is_filled(&on_disk(&mut pool, id), n as u8 + 1));
+    }
+  }
+  
+  #[test]
+  fn close_refuses_while_pages_are_pinned() {
+    let db = TempDb::new();
+    let mut pool = db.pool(4);
+    let id = new_filled(&mut pool, 3);
+    pool.fetch_page(id).unwrap();
+    
+    assert!(matches!(
+      pool.close(),
+      Err(PoolError::PagePinned { page_id }) if page_id == id
+    ));
+    
+    pool.unpin_page(id, false).unwrap();
+    pool.close().unwrap();
+  }
+  
+  #[test]
+  fn sync_makes_data_visible_to_another_pager() {
+    let db = TempDb::new();
+    let mut pool = db.pool(4);
+    let id = new_filled(&mut pool, 4);
+    pool.sync().unwrap();
+    
+    let mut other = Pager::open(&db.0).unwrap();
+    let mut buf = page(0);
+    other.read_page(id, &mut buf).unwrap();
+    assert!(is_filled(&buf, 4));
+  }
+  
+  #[test]
+  fn dropping_the_pool_flushes_dirty_pages() {
+    let db = TempDb::new();
+    let id = {
+      let mut pool = db.pool(2);
+      new_filled(&mut pool, 6)
+    };
+    
+    let mut pool = db.pool(2);
+    assert!(is_filled(&read(&mut pool, id), 6));
+  }
+  
+  #[test]
+  fn set_catalog_root_flushes_first_and_persists() {
+    let db = TempDb::new();
+    let mut pool = db.pool(4);
+    let id = new_filled(&mut pool, 8);
+    
+    pool.set_catalog_root(id).unwrap();
+    assert_eq!(pool.header().catalog_root, id);
+    assert!(!frame_of(&pool, id).dirty, "new root must be on disk before the header points at it");
+    assert!(is_filled(&on_disk(&mut pool, id), 8));
+    drop(pool);
+    
+    let pool = db.pool(4);
+    assert_eq!(pool.header().catalog_root, id);
+  }
+  
+  #[test]
+  fn set_catalog_root_to_same_value_does_nothing() {
+    let db = TempDb::new();
+    let mut pool = db.pool(4);
+    let root = new_filled(&mut pool, 1);
+    pool.set_catalog_root(root).unwrap();
+    
+    let other = new_filled(&mut pool, 2);
+    pool.set_catalog_root(root).unwrap();
+    assert!(frame_of(&pool, other).dirty, "no-op call must not flush");
+  }
+  
+  #[test]
+  fn num_pages_and_header_delegate_to_the_pager() {
+    let db = TempDb::new();
+    let mut pool = db.pool(4);
+    let before = pool.num_pages();
+    assert_eq!(before, pool.pager.num_pages());
+    
+    pool.allocate_page().unwrap();
+    assert_eq!(pool.num_pages(), before + 1);
+    assert_eq!(pool.header().page_count, pool.num_pages());
+  }
+  
+  #[test]
+  fn random_operations_match_model() {
+    for seed in 1..=20u64 {
+      let db = TempDb::new();
+      let mut pool = db.pool(4);
+      let mut model: BTreeMap<u64, u8> = BTreeMap::new();
+      let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+      
+      for step in 0..600 {
+        let at = format!("seed {seed}, step {step}");
+        let ids: Vec<u64> = model.keys().copied().collect();
+        let mut op = rng.below(10);
+        if ids.is_empty() {
+          op = 0;
+        }
+        
+        match op {
+          0..=2 => {
+            let id = pool.allocate_page().expect(&at);
+            assert!(!model.contains_key(&id), "{at}: allocator returned a live page");
+            model.insert(id, 0);
+          }
+          3..=5 => {
+            let id = ids[rng.below(ids.len())];
+            let byte = rng.next() as u8;
+            pool.write_page(id, &page(byte)).expect(&at);
+            model.insert(id, byte);
+          }
+          6..=7 => {
+            let id = ids[rng.below(ids.len())];
+            assert!(is_filled(&read(&mut pool, id), model[&id]), "{at}: page {id}");
+          }
+          8 => {
+            let id = ids[rng.below(ids.len())];
+            pool.free_page(id).expect(&at);
+            model.remove(&id);
+          }
+          _ => {
+            if rng.below(2) == 0 {
+              pool.flush_all().expect(&at);
+            } else {
+              pool.sync().expect(&at);
+            }
+          }
+        }
+        
+        assert_consistent(&pool);
+      }
+      
+      pool.flush_all().unwrap();
+      for (&id, &byte) in &model {
+        assert!(is_filled(&on_disk(&mut pool, id), byte), "seed {seed}: page {id} on disk");
+      }
+      
+      pool.close().unwrap();
+      drop(pool);
+      
+      let mut pool = db.pool(4);
+      for (&id, &byte) in &model {
+        assert!(is_filled(&read(&mut pool, id), byte), "seed {seed}: page {id} after reopen");
+      }
+    }
   }
 }
