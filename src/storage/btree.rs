@@ -1,6 +1,6 @@
 use std::{error::Error, fmt, ops::Bound};
 
-use crate::storage::paging::pager::{NO_PAGE, PAGE_SIZE_USIZE, Pager, PagerError};
+use crate::storage::paging::{buffer_pool::{BufferPool, PoolError}, pager::{NO_PAGE, PAGE_SIZE_USIZE, PagerError}};
 
 pub const MAX_KEY_LEN: usize = 256;
 pub const MAX_VALUE_LEN: usize = 768;
@@ -18,6 +18,7 @@ const MIN_FILL: usize = PAGE_SIZE_USIZE / 4;
 #[derive(Debug)]
 pub enum BTreeError {
   Pager(PagerError),
+  Pool(PoolError), 
   KeyTooLarge { len: usize, max: usize },
   ValueTooLarge { len: usize, max: usize },
   CorruptNode { page_id: u64, reason: &'static str },
@@ -29,6 +30,7 @@ impl fmt::Display for BTreeError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       BTreeError::Pager(e) => write!(f, "pager error: {e}"),
+      BTreeError::Pool(e) => write!(f, "buffer pool error: {e}"),
       BTreeError::KeyTooLarge { len, max } => {
         write!(f, "key of {len} bytes exceeds maximum of {max}")
       }
@@ -46,6 +48,7 @@ impl Error for BTreeError {
   fn source(&self) -> Option<&(dyn Error + 'static)> {
     match self {
       BTreeError::Pager(e) => Some(e),
+      BTreeError::Pool(e) => Some(e),
       _ => None,
     }
   }
@@ -54,6 +57,15 @@ impl Error for BTreeError {
 impl From<PagerError> for BTreeError {
   fn from(e: PagerError) -> Self {
     Self::Pager(e)
+  }
+}
+
+impl From<PoolError> for BTreeError {
+  fn from(e: PoolError) -> Self {
+    match e {
+      PoolError::Pager(e) => Self::Pager(e),
+      other => Self::Pool(other),
+    }
   }
 }
 
@@ -376,9 +388,9 @@ impl BTree {
     }
   }
 
-  pub fn create(pager: &mut Pager) -> Result<Self> {
-    let root = pager.allocate_page()?;
-    pager.write_page(
+  pub fn create(pool: &mut BufferPool) -> Result<Self> {
+    let root = pool.allocate_page()?;
+    pool.write_page(
       root,
       &encode_leaf(
         root,
@@ -394,46 +406,31 @@ impl BTree {
     })
   }
 
-  pub fn open_or_create_catalog(pager: &mut Pager) -> Result<Self> {
-    if pager.header.catalog_root == NO_PAGE {
-      let mut tree = Self::create(pager)?;
+  pub fn open_or_create_catalog(pool: &mut BufferPool) -> Result<Self> {
+    let catalog_root = pool.header().catalog_root;
+    if catalog_root == NO_PAGE {
+      let mut tree = Self::create(pool)?;
       tree.is_catalog = true;
-      let old = pager.header.catalog_root;
-      pager.header.catalog_root = tree.root;
-      if let Err(e) = pager.write_header() {
-        pager.header.catalog_root = old;
-        return Err(e.into());
-      }
+      pool.set_catalog_root(tree.root)?;
       Ok(tree)
     } else {
-      Ok(Self {
-        root: pager.header.catalog_root,
-        is_catalog: true,
-      })
+      Ok(Self { root: catalog_root, is_catalog: true })
     }
   }
 
-  pub fn save_catalog_root(&self, pager: &mut Pager) -> Result<()> {
-    if pager.header.catalog_root != self.root {
-      let old = pager.header.catalog_root;
-      pager.header.catalog_root = self.root;
-      if let Err(e) = pager.write_header() {
-        pager.header.catalog_root = old;
-        return Err(e.into());
-      }
-    }
-    Ok(())
+  pub fn save_catalog_root(&self, pool: &mut BufferPool) -> Result<()> {
+    Ok(pool.set_catalog_root(self.root)?)
   }
 
   pub fn root(&self) -> u64 {
     self.root
   }
 
-  fn set_root(&mut self, pager: &mut Pager, new_root: u64) -> Result<()> {
+  fn set_root(&mut self, pool: &mut BufferPool, new_root: u64) -> Result<()> {
     let old = self.root;
     self.root = new_root;
     if self.is_catalog
-      && let Err(e) = self.save_catalog_root(pager)
+      && let Err(e) = self.save_catalog_root(pool)
     {
       self.root = old;
       return Err(e);
@@ -441,24 +438,24 @@ impl BTree {
     Ok(())
   }
 
-  fn read_node(pager: &mut Pager, page_id: u64) -> Result<Node> {
+  fn read_node(pool: &mut BufferPool, page_id: u64) -> Result<Node> {
     let mut buf = [0u8; PAGE_SIZE_USIZE];
-    pager.read_page(page_id, &mut buf)?;
+    pool.read_page(page_id, &mut buf)?;
     decode_node(page_id, &buf)
   }
 
-  fn write_leaf(pager: &mut Pager, page_id: u64, leaf: &Leaf) -> Result<()> {
-    Ok(pager.write_page(page_id, &encode_leaf(page_id, leaf)?)?)
+  fn write_leaf(pool: &mut BufferPool, page_id: u64, leaf: &Leaf) -> Result<()> {
+    Ok(pool.write_page(page_id, &encode_leaf(page_id, leaf)?)?)
   }
 
-  fn write_internal(pager: &mut Pager, page_id: u64, node: &Internal) -> Result<()> {
-    Ok(pager.write_page(page_id, &encode_internal(page_id, node)?)?)
+  fn write_internal(pool: &mut BufferPool, page_id: u64, node: &Internal) -> Result<()> {
+    Ok(pool.write_page(page_id, &encode_internal(page_id, node)?)?)
   }
 
-  pub fn get(&self, pager: &mut Pager, key: &[u8]) -> Result<Option<Vec<u8>>> {
+  pub fn get(&self, pool: &mut BufferPool, key: &[u8]) -> Result<Option<Vec<u8>>> {
     let mut page = self.root;
     loop {
-      match Self::read_node(pager, page)? {
+      match Self::read_node(pool, page)? {
         Node::Internal(n) => page = n.children[n.child_index(key)],
         Node::Leaf(mut leaf) => {
           return Ok(match leaf.find(key) {
@@ -472,7 +469,7 @@ impl BTree {
 
   pub fn insert(
     &mut self,
-    pager: &mut Pager,
+    pool: &mut BufferPool,
     key: &[u8],
     value: &[u8],
   ) -> Result<Option<Vec<u8>>> {
@@ -480,30 +477,30 @@ impl BTree {
     check_value(value.len())?;
 
     let root = self.root;
-    let (old, split) = Self::insert_rec(pager, root, key, value)?;
+    let (old, split) = Self::insert_rec(pool, root, key, value)?;
     if let Some((sep, right)) = split {
-      let new_root = pager.allocate_page()?;
+      let new_root = pool.allocate_page()?;
       Self::write_internal(
-        pager,
+        pool,
         new_root,
         &Internal {
           keys: vec![sep],
           children: vec![root, right],
         },
       )?;
-      self.set_root(pager, new_root)?;
+      self.set_root(pool, new_root)?;
     }
 
     Ok(old)
   }
 
   fn insert_rec(
-    pager: &mut Pager,
+    pool: &mut BufferPool,
     page_id: u64,
     key: &[u8],
     value: &[u8],
   ) -> Result<InsertOutcome> {
-    match Self::read_node(pager, page_id)? {
+    match Self::read_node(pool, page_id)? {
       Node::Leaf(mut leaf) => {
         let old = match leaf.find(key) {
           Ok(i) => Some(std::mem::replace(&mut leaf.entries[i].1, value.to_vec())),
@@ -513,22 +510,22 @@ impl BTree {
           }
         };
         if leaf.size() <= PAGE_SIZE_USIZE {
-          Self::write_leaf(pager, page_id, &leaf)?;
+          Self::write_leaf(pool, page_id, &leaf)?;
           return Ok((old, None));
         }
 
-        let new_id = pager.allocate_page()?;
+        let new_id = pool.allocate_page()?;
         let right = leaf.split_off_right();
         leaf.next = new_id;
         let sep = right.entries[0].0.clone();
-        Self::write_leaf(pager, new_id, &right)?;
-        Self::write_leaf(pager, page_id, &leaf)?;
+        Self::write_leaf(pool, new_id, &right)?;
+        Self::write_leaf(pool, page_id, &leaf)?;
 
         Ok((old, Some((sep, new_id))))
       }
       Node::Internal(mut node) => {
         let idx = node.child_index(key);
-        let (old, split) = Self::insert_rec(pager, node.children[idx], key, value)?;
+        let (old, split) = Self::insert_rec(pool, node.children[idx], key, value)?;
         let Some((sep, right_id)) = split else {
           return Ok((old, None));
         };
@@ -536,63 +533,63 @@ impl BTree {
         node.keys.insert(idx, sep);
         node.children.insert(idx + 1, right_id);
         if node.size() <= PAGE_SIZE_USIZE {
-          Self::write_internal(pager, page_id, &node)?;
+          Self::write_internal(pool, page_id, &node)?;
           return Ok((old, None));
         }
 
-        let new_id = pager.allocate_page()?;
+        let new_id = pool.allocate_page()?;
         let (promoted, right) = node.split();
-        Self::write_internal(pager, new_id, &right)?;
-        Self::write_internal(pager, page_id, &node)?;
+        Self::write_internal(pool, new_id, &right)?;
+        Self::write_internal(pool, page_id, &node)?;
 
         Ok((old, Some((promoted, new_id))))
       }
     }
   }
 
-  pub fn delete(&mut self, pager: &mut Pager, key: &[u8]) -> Result<Option<Vec<u8>>> {
+  pub fn delete(&mut self, pool: &mut BufferPool, key: &[u8]) -> Result<Option<Vec<u8>>> {
     if key.len() > MAX_KEY_LEN {
       return Ok(None);
     }
 
     let root = self.root;
-    let (old, _, promoted) = Self::delete_rec(pager, root, key)?;
+    let (old, _, promoted) = Self::delete_rec(pool, root, key)?;
     if let Some((promoted_key, right_page_id)) = promoted {
-      let new_root_id = pager.allocate_page()?;
+      let new_root_id = pool.allocate_page()?;
       Self::write_internal(
-        pager,
+        pool,
         new_root_id,
         &Internal {
           keys: vec![promoted_key],
           children: vec![root, right_page_id],
         },
       )?;
-      self.set_root(pager, new_root_id)?;
+      self.set_root(pool, new_root_id)?;
     }
 
     if old.is_some() {
-      self.collapse_root(pager)?;
+      self.collapse_root(pool)?;
     }
 
     Ok(old)
   }
 
-  fn delete_rec(pager: &mut Pager, page_id: u64, key: &[u8]) -> DeleteRecReturn {
-    match Self::read_node(pager, page_id)? {
+  fn delete_rec(pool: &mut BufferPool, page_id: u64, key: &[u8]) -> DeleteRecReturn {
+    match Self::read_node(pool, page_id)? {
       Node::Leaf(mut leaf) => {
         let Ok(i) = leaf.find(key) else {
           return Ok((None, false, None));
         };
 
         let (_, old) = leaf.entries.remove(i);
-        Self::write_leaf(pager, page_id, &leaf)?;
+        Self::write_leaf(pool, page_id, &leaf)?;
 
         Ok((Some(old), leaf.size() < MIN_FILL, None))
       }
       Node::Internal(mut node) => {
         let idx = node.child_index(key);
         let (old, child_underflow, child_split) =
-          Self::delete_rec(pager, node.children[idx], key)?;
+          Self::delete_rec(pool, node.children[idx], key)?;
 
         if old.is_none() {
           return Ok((None, false, None));
@@ -604,18 +601,18 @@ impl BTree {
         }
 
         if child_underflow {
-          Self::rebalance_child(pager, page_id, &mut node, idx)?;
+          Self::rebalance_child(pool, page_id, &mut node, idx)?;
         }
 
         if node.size() <= PAGE_SIZE_USIZE {
-          Self::write_internal(pager, page_id, &node)?;
+          Self::write_internal(pool, page_id, &node)?;
           return Ok((old, node.size() < MIN_FILL, None));
         }
 
-        let new_id = pager.allocate_page()?;
+        let new_id = pool.allocate_page()?;
         let (promoted, right) = node.split();
-        Self::write_internal(pager, new_id, &right)?;
-        Self::write_internal(pager, page_id, &node)?;
+        Self::write_internal(pool, new_id, &right)?;
+        Self::write_internal(pool, page_id, &node)?;
 
         Ok((old, node.size() < MIN_FILL, Some((promoted, new_id))))
       }
@@ -623,7 +620,7 @@ impl BTree {
   }
 
   fn rebalance_child(
-    pager: &mut Pager,
+    pool: &mut BufferPool,
     parent_id: u64,
     parent: &mut Internal,
     idx: usize,
@@ -643,24 +640,24 @@ impl BTree {
     let (left_id, right_id) = (parent.children[li], parent.children[li + 1]);
 
     match (
-      Self::read_node(pager, left_id)?,
-      Self::read_node(pager, right_id)?,
+      Self::read_node(pool, left_id)?,
+      Self::read_node(pool, right_id)?,
     ) {
       (Node::Leaf(mut left), Node::Leaf(right)) => {
         left.next = right.next;
         left.entries.extend(right.entries);
 
         if left.size() <= PAGE_SIZE_USIZE {
-          Self::write_leaf(pager, left_id, &left)?;
+          Self::write_leaf(pool, left_id, &left)?;
           parent.keys.remove(li);
           parent.children.remove(li + 1);
-          pager.free_page(right_id)?;
+          pool.free_page(right_id)?;
         } else {
           let new_right = left.split_off_right();
           left.next = right_id;
           parent.keys[li] = new_right.entries[0].0.clone();
-          Self::write_leaf(pager, left_id, &left)?;
-          Self::write_leaf(pager, right_id, &new_right)?;
+          Self::write_leaf(pool, left_id, &left)?;
+          Self::write_leaf(pool, right_id, &new_right)?;
         }
       }
       (Node::Internal(mut left), Node::Internal(right)) => {
@@ -669,15 +666,15 @@ impl BTree {
         left.children.extend(right.children);
 
         if left.size() <= PAGE_SIZE_USIZE {
-          Self::write_internal(pager, left_id, &left)?;
+          Self::write_internal(pool, left_id, &left)?;
           parent.keys.remove(li);
           parent.children.remove(li + 1);
-          pager.free_page(right_id)?;
+          pool.free_page(right_id)?;
         } else {
           let (promoted, new_right) = left.split();
           parent.keys[li] = promoted;
-          Self::write_internal(pager, left_id, &left)?;
-          Self::write_internal(pager, right_id, &new_right)?;
+          Self::write_internal(pool, left_id, &left)?;
+          Self::write_internal(pool, right_id, &new_right)?;
         }
       }
       _ => {
@@ -691,17 +688,17 @@ impl BTree {
     Ok(())
   }
 
-  fn collapse_root(&mut self, pager: &mut Pager) -> Result<()> {
+  fn collapse_root(&mut self, pool: &mut BufferPool) -> Result<()> {
     loop {
       let root = self.root;
-      match Self::read_node(pager, root)? {
+      match Self::read_node(pool, root)? {
         Node::Internal(n) if n.keys.is_empty() => {
           let Some(&only_child) = n.children.first() else {
             return Ok(());
           };
 
-          self.set_root(pager, only_child)?;
-          pager.free_page(root)?;
+          self.set_root(pool, only_child)?;
+          pool.free_page(root)?;
         }
         _ => return Ok(()),
       }
@@ -710,13 +707,13 @@ impl BTree {
 
   pub fn range(
     &self,
-    pager: &mut Pager,
+    pool: &mut BufferPool,
     start: Bound<&[u8]>,
     end: Bound<&[u8]>,
   ) -> Result<Vec<Entry>> {
     let mut page = self.root;
     let mut cur = loop {
-      match Self::read_node(pager, page)? {
+      match Self::read_node(pool, page)? {
         Node::Internal(n) => {
           page = match start {
             Bound::Unbounded => n.children[0],
@@ -757,13 +754,13 @@ impl BTree {
       }
 
       hops += 1;
-      if hops > pager.num_pages() {
+      if hops > pool.num_pages() {
         return Err(BTreeError::CorruptNode {
           page_id: next,
           reason: "leaf chain has a cycle",
         });
       }
-      cur = match Self::read_node(pager, next)? {
+      cur = match Self::read_node(pool, next)? {
         Node::Leaf(leaf) => leaf,
         Node::Internal(_) => {
           return Err(BTreeError::CorruptNode {
@@ -775,11 +772,11 @@ impl BTree {
     }
   }
 
-  pub fn scan_all(&self, pager: &mut Pager) -> Result<Vec<Entry>> {
-    self.range(pager, Bound::Unbounded, Bound::Unbounded)
+  pub fn scan_all(&self, pool: &mut BufferPool) -> Result<Vec<Entry>> {
+    self.range(pool, Bound::Unbounded, Bound::Unbounded)
   }
 
-  pub fn check(&self, pager: &mut Pager) -> Result<TreeStats> {
+  pub fn check(&self, pool: &mut BufferPool) -> Result<TreeStats> {
     struct Walk {
       leaf_depth: Option<usize>,
       leaves: Vec<(u64, u64)>,
@@ -791,7 +788,7 @@ impl BTree {
     }
 
     fn walk(
-      pager: &mut Pager,
+      pool: &mut BufferPool,
       page_id: u64,
       lo: Option<&[u8]>,
       hi: Option<&[u8]>,
@@ -801,7 +798,7 @@ impl BTree {
     ) -> Result<()> {
       let in_bounds = |k: &[u8]| lo.is_none_or(|l| k >= l) && hi.is_none_or(|h| k < h);
 
-      match BTree::read_node(pager, page_id)? {
+      match BTree::read_node(pool, page_id)? {
         Node::Leaf(leaf) => {
           if leaf.entries.is_empty() && !is_root {
             return Err(bad(page_id, "empty non-root leaf"));
@@ -856,7 +853,7 @@ impl BTree {
             } else {
               Some(node.keys[i].as_slice())
             };
-            walk(pager, child, child_lo, child_hi, depth + 1, false, w)?;
+            walk(pool, child, child_lo, child_hi, depth + 1, false, w)?;
           }
         }
       }
@@ -875,7 +872,7 @@ impl BTree {
       },
     };
     let root = self.root;
-    walk(pager, root, None, None, 1, true, &mut w)?;
+    walk(pool, root, None, None, 1, true, &mut w)?;
 
     for pair in w.leaves.windows(2) {
       if pair[0].1 != pair[1].0 {
@@ -896,16 +893,15 @@ impl BTree {
 
 #[cfg(test)]
 mod tests {
-  use std::{
-    collections::BTreeMap,
-    ops::Bound,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-  };
+  use std::{collections::BTreeMap, ops::Bound, path::PathBuf, sync::atomic::{AtomicU64, Ordering}};
+
+  use crate::storage::paging::pager::Pager;
 
   use super::*;
 
   struct TempDb(PathBuf);
+
+  const POOL_FRAMES: usize = 8;
 
   impl TempDb {
     fn new() -> Self {
@@ -917,8 +913,11 @@ mod tests {
       Self(path)
     }
 
-    fn open(&self) -> Pager {
-      Pager::open(&self.0).unwrap()
+    fn open(&self) -> BufferPool {
+      self.open_with(POOL_FRAMES)
+    }
+    fn open_with(&self, frames: usize) -> BufferPool {
+      BufferPool::new(Pager::open(&self.0).unwrap(), frames)
     }
   }
 
@@ -928,26 +927,32 @@ mod tests {
     }
   }
 
-  fn new_pager() -> Pager {
+  fn setup_with(frames: usize) -> (BufferPool, BTree) {
+    let mut pool = TempDb::new().open_with(frames);
+    let tree = BTree::create(&mut pool).unwrap();
+    (pool, tree)
+  }
+  
+  fn new_pool() -> BufferPool {
     TempDb::new().open()
   }
 
-  fn setup() -> (Pager, BTree) {
-    let mut pager = new_pager();
-    let tree = BTree::create(&mut pager).unwrap();
-    (pager, tree)
+  fn setup() -> (BufferPool, BTree) {
+    let mut pool = new_pool();
+    let tree = BTree::create(&mut pool).unwrap();
+    (pool, tree)
   }
 
   fn key(i: u32) -> Vec<u8> {
     format!("key{i:06}").into_bytes()
   }
 
-  fn filled(n: u32) -> (Pager, BTree) {
-    let (mut pager, mut tree) = setup();
+  fn filled(n: u32) -> (BufferPool, BTree) {
+    let (mut pool, mut tree) = setup();
     for i in 0..n {
-      tree.insert(&mut pager, &key(i), &[i as u8; 200]).unwrap();
+      tree.insert(&mut pool, &key(i), &[i as u8; 200]).unwrap();
     }
-    (pager, tree)
+    (pool, tree)
   }
 
   struct Rng(u64);
@@ -1098,59 +1103,59 @@ mod tests {
 
   #[test]
   fn empty_tree() {
-    let (mut pager, mut tree) = setup();
-    assert_eq!(tree.get(&mut pager, b"x").unwrap(), None);
-    assert_eq!(tree.delete(&mut pager, b"x").unwrap(), None);
-    assert!(tree.scan_all(&mut pager).unwrap().is_empty());
-    let stats = tree.check(&mut pager).unwrap();
+    let (mut pool, mut tree) = setup();
+    assert_eq!(tree.get(&mut pool, b"x").unwrap(), None);
+    assert_eq!(tree.delete(&mut pool, b"x").unwrap(), None);
+    assert!(tree.scan_all(&mut pool).unwrap().is_empty());
+    let stats = tree.check(&mut pool).unwrap();
     assert_eq!((stats.depth, stats.leaf_nodes, stats.entries), (1, 1, 0));
   }
 
   #[test]
   fn insert_get_overwrite_delete() {
-    let (mut pager, mut tree) = setup();
-    assert_eq!(tree.insert(&mut pager, b"k", b"one").unwrap(), None);
+    let (mut pool, mut tree) = setup();
+    assert_eq!(tree.insert(&mut pool, b"k", b"one").unwrap(), None);
     assert_eq!(
-      tree.insert(&mut pager, b"k", b"two").unwrap(),
+      tree.insert(&mut pool, b"k", b"two").unwrap(),
       Some(b"one".to_vec())
     );
-    assert_eq!(tree.get(&mut pager, b"k").unwrap(), Some(b"two".to_vec()));
+    assert_eq!(tree.get(&mut pool, b"k").unwrap(), Some(b"two".to_vec()));
     assert_eq!(
-      tree.delete(&mut pager, b"k").unwrap(),
+      tree.delete(&mut pool, b"k").unwrap(),
       Some(b"two".to_vec())
     );
-    assert_eq!(tree.get(&mut pager, b"k").unwrap(), None);
+    assert_eq!(tree.get(&mut pool, b"k").unwrap(), None);
   }
 
   #[test]
   fn size_limits() {
-    let (mut pager, mut tree) = setup();
+    let (mut pool, mut tree) = setup();
     let k = [1; MAX_KEY_LEN + 1];
     let v = [2; MAX_VALUE_LEN + 1];
 
-    tree.insert(&mut pager, &k[..MAX_KEY_LEN], &v[..MAX_VALUE_LEN])
+    tree.insert(&mut pool, &k[..MAX_KEY_LEN], &v[..MAX_VALUE_LEN])
       .unwrap();
     assert!(matches!(
-      tree.insert(&mut pager, &k, b""),
+      tree.insert(&mut pool, &k, b""),
       Err(BTreeError::KeyTooLarge { len: 257, max: 256 })
     ));
     assert!(matches!(
-      tree.insert(&mut pager, b"", &v),
+      tree.insert(&mut pool, b"", &v),
       Err(BTreeError::ValueTooLarge { len: 769, max: 768 })
     ));
-    assert_eq!(tree.delete(&mut pager, &k).unwrap(), None);
-    assert_eq!(tree.check(&mut pager).unwrap().entries, 1);
+    assert_eq!(tree.delete(&mut pool, &k).unwrap(), None);
+    assert_eq!(tree.check(&mut pool).unwrap().entries, 1);
   }
 
   #[test]
   fn splitting_grows_the_tree() {
-    let (mut pager, tree) = filled(1000);
-    let stats = tree.check(&mut pager).unwrap();
+    let (mut pool, tree) = filled(1000);
+    let stats = tree.check(&mut pool).unwrap();
     assert!(stats.depth >= 2);
     assert_eq!(stats.entries, 1000);
     for i in 0..1000 {
       assert_eq!(
-        tree.get(&mut pager, &key(i)).unwrap(),
+        tree.get(&mut pool, &key(i)).unwrap(),
         Some(vec![i as u8; 200])
       );
     }
@@ -1159,18 +1164,18 @@ mod tests {
   #[test]
   fn deleting_everything_collapses_to_one_leaf() {
     for reverse in [false, true] {
-      let (mut pager, mut tree) = filled(500);
+      let (mut pool, mut tree) = filled(500);
       let mut order: Vec<u32> = (0..500).collect();
       if reverse {
         order.reverse();
       }
       for (n, i) in order.into_iter().enumerate() {
-        assert!(tree.delete(&mut pager, &key(i)).unwrap().is_some());
+        assert!(tree.delete(&mut pool, &key(i)).unwrap().is_some());
         if n % 25 == 0 {
-          tree.check(&mut pager).unwrap();
+          tree.check(&mut pool).unwrap();
         }
       }
-      let stats = tree.check(&mut pager).unwrap();
+      let stats = tree.check(&mut pool).unwrap();
       assert_eq!(
         (
           stats.depth,
@@ -1185,7 +1190,7 @@ mod tests {
 
   #[test]
   fn range_honours_every_bound_kind() {
-    let (mut pager, tree) = filled(200);
+    let (mut pool, tree) = filled(200);
     let model: Vec<Vec<u8>> = (0..200).map(key).collect();
     let (lo, hi) = (key(37), key(151));
     let bounds = |k: &'_ [u8]| -> [Bound<Vec<u8>>; 3] {
@@ -1201,7 +1206,7 @@ mod tests {
         let s = start.as_ref().map(Vec::as_slice);
         let e = end.as_ref().map(Vec::as_slice);
         let got: Vec<_> = tree
-          .range(&mut pager, s, e)
+          .range(&mut pool, s, e)
           .unwrap()
           .into_iter()
           .map(|x| x.0)
@@ -1216,77 +1221,77 @@ mod tests {
     }
 
     let reversed = tree
-      .range(&mut pager, Bound::Included(&hi), Bound::Included(&lo))
+      .range(&mut pool, Bound::Included(&hi), Bound::Included(&lo))
       .unwrap();
     assert!(reversed.is_empty());
   }
 
   #[test]
   fn check_detects_broken_leaf_chain() {
-    let (mut pager, tree) = filled(100);
-    let Node::Internal(root) = BTree::read_node(&mut pager, tree.root()).unwrap() else {
+    let (mut pool, tree) = filled(100);
+    let Node::Internal(root) = BTree::read_node(&mut pool, tree.root()).unwrap() else {
       panic!("expected internal root")
     };
     let first = root.children[0];
-    let Node::Leaf(mut leaf) = BTree::read_node(&mut pager, first).unwrap() else {
+    let Node::Leaf(mut leaf) = BTree::read_node(&mut pool, first).unwrap() else {
       panic!("expected leaf")
     };
     leaf.next = first;
-    BTree::write_leaf(&mut pager, first, &leaf).unwrap();
+    BTree::write_leaf(&mut pool, first, &leaf).unwrap();
 
     assert!(matches!(
-      tree.check(&mut pager),
+      tree.check(&mut pool),
       Err(BTreeError::CorruptNode { .. })
     ));
-    assert!(tree.scan_all(&mut pager).is_err());
+    assert!(tree.scan_all(&mut pool).is_err());
   }
 
   #[test]
   fn catalog_root_follows_splits_and_collapses() {
-    let mut pager = new_pager();
-    let mut tree = BTree::open_or_create_catalog(&mut pager).unwrap();
+    let mut pool = new_pool();
+    let mut tree = BTree::open_or_create_catalog(&mut pool).unwrap();
     let first_root = tree.root();
 
     for i in 0..100 {
-      tree.insert(&mut pager, &key(i), &[0; 200]).unwrap();
+      tree.insert(&mut pool, &key(i), &[0; 200]).unwrap();
     }
     assert_ne!(tree.root(), first_root);
-    assert_eq!(pager.header.catalog_root, tree.root());
+    assert_eq!(pool.header().catalog_root, tree.root());
 
     for i in 0..100 {
-      tree.delete(&mut pager, &key(i)).unwrap();
+      tree.delete(&mut pool, &key(i)).unwrap();
     }
-    assert_eq!(pager.header.catalog_root, tree.root());
+    assert_eq!(pool.header().catalog_root, tree.root());
     assert_eq!(
-      BTree::open_or_create_catalog(&mut pager).unwrap().root(),
+      BTree::open_or_create_catalog(&mut pool).unwrap().root(),
       tree.root()
     );
   }
 
   #[test]
   fn ordinary_tree_leaves_catalog_root_alone() {
-    let (pager, _tree) = filled(100);
-    assert_eq!(pager.header.catalog_root, NO_PAGE);
+    let (pool, _tree) = filled(100);
+    assert_eq!(pool.header().catalog_root, NO_PAGE);
   }
 
   #[test]
   fn data_survives_reopening_the_file() {
     let db = TempDb::new();
     {
-      let mut pager = db.open();
-      let mut tree = BTree::open_or_create_catalog(&mut pager).unwrap();
+      let mut pool = db.open();
+      let mut tree = BTree::open_or_create_catalog(&mut pool).unwrap();
       for i in 0..300 {
-        tree.insert(&mut pager, &key(i), &[i as u8; 200]).unwrap();
+        tree.insert(&mut pool, &key(i), &[i as u8; 200]).unwrap();
       }
-      pager.sync().unwrap();
+      pool.sync().unwrap();
     }
 
-    let mut pager = db.open();
-    let tree = BTree::open_or_create_catalog(&mut pager).unwrap();
-    assert_eq!(tree.check(&mut pager).unwrap().entries, 300);
+    let mut pool = db.open();
+    let tree = BTree::open_or_create_catalog(&mut pool).unwrap();
+    assert_eq!(tree.check(&mut pool).unwrap().entries, 300);
     for i in 0..300 {
       assert_eq!(
-        tree.get(&mut pager, &key(i)).unwrap(),
+        tree.get(&mut pool, &key(i)).unwrap(),
         Some(vec![i as u8; 200])
       );
     }
@@ -1294,24 +1299,24 @@ mod tests {
 
   #[test]
   fn freed_pages_are_reused() {
-    let (mut pager, mut tree) = filled(500);
-    let pages = pager.num_pages();
+    let (mut pool, mut tree) = filled(500);
+    let pages = pool.num_pages();
 
     for _ in 0..3 {
       for i in 0..500 {
-        tree.delete(&mut pager, &key(i)).unwrap();
+        tree.delete(&mut pool, &key(i)).unwrap();
       }
       for i in 0..500 {
-        tree.insert(&mut pager, &key(i), &[0; 200]).unwrap();
+        tree.insert(&mut pool, &key(i), &[0; 200]).unwrap();
       }
-      assert_eq!(pager.num_pages(), pages);
+      assert_eq!(pool.num_pages(), pages);
     }
   }
 
   #[test]
   fn random_operations_match_model() {
     for seed in 1..=40u64 {
-      let (mut pager, mut tree) = setup();
+      let (mut pool, mut tree) = setup();
       let mut model = BTreeMap::new();
       let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
 
@@ -1323,23 +1328,51 @@ mod tests {
         let at = format!("seed {seed}, step {step}");
         if rng.below(5) < 3 {
           let v = vec![step as u8; rng.below(MAX_VALUE_LEN + 1)];
-          let got = tree.insert(&mut pager, &k, &v).expect(&at);
+          let got = tree.insert(&mut pool, &k, &v).expect(&at);
           assert_eq!(got, model.insert(k, v), "{at}");
         } else {
-          let got = tree.delete(&mut pager, &k).expect(&at);
+          let got = tree.delete(&mut pool, &k).expect(&at);
           assert_eq!(got, model.remove(&k), "{at}");
         }
 
         if step % 100 == 0 {
-          tree.check(&mut pager).expect(&at);
+          tree.check(&mut pool).expect(&at);
         }
       }
 
       assert_eq!(
-        tree.scan_all(&mut pager).unwrap(),
+        tree.scan_all(&mut pool).unwrap(),
         model.into_iter().collect::<Vec<_>>()
       );
-      tree.check(&mut pager).unwrap();
+      tree.check(&mut pool).unwrap();
     }
+  }
+
+  #[test]
+  fn single_frame_pool_is_enough() {
+    let (mut pool, mut tree) = setup_with(1);
+    for i in 0..400 {
+      tree.insert(&mut pool, &key(i), &[i as u8; 200]).unwrap();
+    }
+    assert_eq!(tree.check(&mut pool).unwrap().entries, 400);
+    for i in 0..400 {
+      assert_eq!(tree.get(&mut pool, &key(i)).unwrap(), Some(vec![i as u8; 200]));
+    }
+    assert!(pool.frames.iter().all(|f| f.pin_count == 0));
+  }
+
+  #[test]
+  fn dirty_pages_reach_disk_on_drop() {
+    let db = TempDb::new();
+    {
+      let mut pool = db.open();
+      let mut tree = BTree::open_or_create_catalog(&mut pool).unwrap();
+      for i in 0..300 {
+        tree.insert(&mut pool, &key(i), &[i as u8; 200]).unwrap();
+      }
+    }
+    let mut pool = db.open();
+    let tree = BTree::open_or_create_catalog(&mut pool).unwrap();
+    assert_eq!(tree.check(&mut pool).unwrap().entries, 300);
   }
 }
