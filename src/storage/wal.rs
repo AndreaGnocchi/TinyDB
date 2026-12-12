@@ -475,3 +475,609 @@ impl Wal {
     Ok(())
   }
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+  struct TempDir(std::path::PathBuf);
+
+  impl TempDir {
+    fn new() -> Self {
+      let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+      let p = std::env::temp_dir().join(format!("tinywal-test-{}-{}", std::process::id(), id));
+      fs::create_dir_all(&p).unwrap();
+      TempDir(p)
+    }
+    fn path(&self, name: &str) -> std::path::PathBuf {
+      self.0.join(name)
+    }
+  }
+
+  impl Drop for TempDir {
+    fn drop(&mut self) {
+      let _ = fs::remove_dir_all(&self.0);
+    }
+  }
+
+  struct Fixture {
+    dir: TempDir,
+    db: File,
+  }
+
+  impl Fixture {
+    fn new() -> Self {
+      let dir = TempDir::new();
+      let db = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(dir.path("test.db"))
+        .unwrap();
+      Fixture { dir, db }
+    }
+    fn wal_path(&self) -> std::path::PathBuf {
+      self.dir.path("test.wal")
+    }
+    fn open(&self) -> Wal {
+      Wal::open(self.wal_path(), &self.db).unwrap()
+    }
+    fn wal_len(&self) -> u64 {
+      fs::metadata(self.wal_path()).unwrap().len()
+    }
+  }
+
+  fn page(fill: u8) -> [u8; PAGE_SIZE_USIZE] {
+    [fill; PAGE_SIZE_USIZE]
+  }
+
+  fn read_db_page(db: &File, id: u64) -> [u8; PAGE_SIZE_USIZE] {
+    let mut buf = [0u8; PAGE_SIZE_USIZE];
+    db.read_exact_at(&mut buf, id * PAGE_SIZE_USIZE as u64).unwrap();
+    buf
+  }
+
+  fn db_len(db: &File) -> u64 {
+    db.metadata().unwrap().len()
+  }
+
+  fn make_header(magic: &[u8; 8], version: u32, page_size: u32, salt: u64) -> Vec<u8> {
+    let mut h = Vec::new();
+    h.extend_from_slice(magic);
+    h.extend_from_slice(&version.to_le_bytes());
+    h.extend_from_slice(&page_size.to_le_bytes());
+    h.extend_from_slice(&salt.to_le_bytes());
+    let cs = Wal::hash64(0, &h);
+    h.extend_from_slice(&cs.to_le_bytes());
+    h
+  }
+
+  fn good_header() -> Vec<u8> {
+    make_header(WAL_MAGIC, WAL_VERSION, PAGE_SIZE_USIZE as u32, 42)
+  }
+
+  fn commit_tx(wal: &mut Wal, pages: &[(u64, u8)], header_fill: u8, db_size: u64) {
+    for &(id, fill) in pages {
+      wal.append_frame(id, &page(fill)).unwrap();
+    }
+    wal.commit(&page(header_fill), db_size).unwrap();
+  }
+
+  fn corrupt_byte(path: &Path, offset: u64) {
+    let f = File::options().read(true).write(true).open(path).unwrap();
+    let mut b = [0u8; 1];
+    f.read_exact_at(&mut b, offset).unwrap();
+    b[0] = b[0].wrapping_add(1);
+    f.write_all_at(&b, offset).unwrap();
+  }
+
+  #[test]
+  fn hash64_is_deterministic_and_seed_sensitive() {
+    assert_eq!(Wal::hash64(1, b"abc"), Wal::hash64(1, b"abc"));
+    assert_ne!(Wal::hash64(1, b"abc"), Wal::hash64(2, b"abc"));
+    assert_ne!(Wal::hash64(1, b"abc"), Wal::hash64(1, b"abd"));
+  }
+
+  #[test]
+  fn chain_checksum_depends_on_every_input() {
+    let data = page(7);
+    let base = Wal::chain_checksum(1, 2, 3, &data);
+    assert_eq!(base, Wal::chain_checksum(1, 2, 3, &data));
+    assert_ne!(base, Wal::chain_checksum(9, 2, 3, &data));
+    assert_ne!(base, Wal::chain_checksum(1, 9, 3, &data));
+    assert_ne!(base, Wal::chain_checksum(1, 2, 9, &data));
+    assert_ne!(base, Wal::chain_checksum(1, 2, 3, &page(8)));
+  }
+
+  #[test]
+  fn frame_offset_math() {
+    assert_eq!(Wal::frame_offset(0), WAL_HEADER_LEN as u64);
+    assert_eq!(
+      Wal::frame_offset(3),
+      WAL_HEADER_LEN as u64 + 3 * FRAME_SIZE as u64
+    );
+  }
+
+  #[test]
+  fn seed_checksum_depends_on_salt() {
+    assert_ne!(Wal::seed_checksum(1), Wal::seed_checksum(2));
+  }
+
+  #[test]
+  fn error_display_and_source() {
+    assert_eq!(WalError::BadMagic.to_string(), "invalid WAL magic header");
+    assert_eq!(WalError::CorruptHeader.to_string(), "corrupt WAL header");
+    assert_eq!(
+      WalError::UnsupportedVersion(7).to_string(),
+      "unsupported WAL version: 7"
+    );
+    assert!(WalError::Poisoned.source().is_none());
+    let io_err = WalError::from(io::Error::other("boom"));
+    assert!(io_err.to_string().contains("boom"));
+    assert!(io_err.source().is_some());
+  }
+
+  #[test]
+  fn open_creates_fresh_wal_with_valid_header() {
+    let fx = Fixture::new();
+    let wal = fx.open();
+
+    assert_eq!(fx.wal_len(), WAL_HEADER_LEN as u64);
+    assert!(wal.is_clean());
+    assert_eq!(wal.frame_count, 0);
+
+    let bytes = fs::read(fx.wal_path()).unwrap();
+    assert_eq!(&bytes[0..8], WAL_MAGIC);
+    assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), WAL_VERSION);
+    assert_eq!(
+      u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize,
+      PAGE_SIZE_USIZE
+    );
+    let stored = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+    assert_eq!(stored, Wal::hash64(0, &bytes[0..24]));
+  }
+
+  #[test]
+  fn open_reinitializes_torn_header() {
+    let fx = Fixture::new();
+    fs::write(fx.wal_path(), &good_header()[..10]).unwrap();
+    let wal = fx.open();
+    assert!(wal.is_clean());
+    assert_eq!(fx.wal_len(), WAL_HEADER_LEN as u64);
+  }
+
+  #[test]
+  fn open_rejects_bad_magic() {
+    let fx = Fixture::new();
+    fs::write(fx.wal_path(), make_header(b"NOTAWAL!", WAL_VERSION, PAGE_SIZE_USIZE as u32, 1))
+      .unwrap();
+    assert!(matches!(
+      Wal::open(fx.wal_path(), &fx.db),
+      Err(WalError::BadMagic)
+    ));
+  }
+
+  #[test]
+  fn open_rejects_unsupported_version() {
+    let fx = Fixture::new();
+    fs::write(fx.wal_path(), make_header(WAL_MAGIC, 99, PAGE_SIZE_USIZE as u32, 1)).unwrap();
+    assert!(matches!(
+      Wal::open(fx.wal_path(), &fx.db),
+      Err(WalError::UnsupportedVersion(99))
+    ));
+  }
+
+  #[test]
+  fn open_rejects_page_size_mismatch() {
+    let fx = Fixture::new();
+    fs::write(
+      fx.wal_path(),
+      make_header(WAL_MAGIC, WAL_VERSION, PAGE_SIZE_USIZE as u32 * 2, 1),
+    )
+      .unwrap();
+    assert!(matches!(
+      Wal::open(fx.wal_path(), &fx.db),
+      Err(WalError::PageSizeMismatch)
+    ));
+  }
+
+  #[test]
+  fn open_corrupt_header_without_frames_reinitializes() {
+    let fx = Fixture::new();
+    let mut h = good_header();
+    h[31] ^= 0xFF;
+    fs::write(fx.wal_path(), &h).unwrap();
+    let wal = fx.open();
+    assert!(wal.is_clean());
+    let bytes = fs::read(fx.wal_path()).unwrap();
+    assert_eq!(
+      u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
+      Wal::hash64(0, &bytes[0..24])
+    );
+  }
+
+  #[test]
+  fn open_corrupt_header_with_frames_is_an_error() {
+    let fx = Fixture::new();
+    let mut h = good_header();
+    h[31] ^= 0xFF;
+    h.extend_from_slice(&vec![0u8; FRAME_SIZE]);
+    fs::write(fx.wal_path(), &h).unwrap();
+    assert!(matches!(
+      Wal::open(fx.wal_path(), &fx.db),
+      Err(WalError::CorruptHeader)
+    ));
+  }
+
+  #[test]
+  fn read_page_returns_false_for_unknown_page() {
+    let fx = Fixture::new();
+    let wal = fx.open();
+    let mut out = page(0);
+    assert!(!wal.read_page(5, &mut out).unwrap());
+  }
+
+  #[test]
+  fn appended_frames_are_readable_before_commit() {
+    let fx = Fixture::new();
+    let mut wal = fx.open();
+    wal.append_frame(3, &page(0xAB)).unwrap();
+
+    assert!(!wal.is_clean());
+    let mut out = page(0);
+    assert!(wal.read_page(3, &mut out).unwrap());
+    assert_eq!(out, page(0xAB));
+  }
+
+  #[test]
+  fn latest_frame_wins_for_same_page() {
+    let fx = Fixture::new();
+    let mut wal = fx.open();
+    wal.append_frame(2, &page(1)).unwrap();
+    wal.append_frame(2, &page(2)).unwrap();
+    let mut out = page(0);
+    assert!(wal.read_page(2, &mut out).unwrap());
+    assert_eq!(out, page(2));
+  }
+
+  #[test]
+  fn commit_makes_wal_clean_and_readable() {
+    let fx = Fixture::new();
+    let mut wal = fx.open();
+    commit_tx(&mut wal, &[(1, 0x11), (2, 0x22)], 0x99, 3);
+
+    assert!(wal.is_clean());
+    assert_eq!(wal.committed_frames, 3);
+    assert_eq!(wal.committed_db_size, 3);
+    assert_eq!(fx.wal_len(), Wal::frame_offset(3));
+
+    let mut out = page(0);
+    assert!(wal.read_page(0, &mut out).unwrap());
+    assert_eq!(out, page(0x99));
+    assert!(wal.read_page(1, &mut out).unwrap());
+    assert_eq!(out, page(0x11));
+    assert!(wal.read_page(2, &mut out).unwrap());
+    assert_eq!(out, page(0x22));
+  }
+
+  #[test]
+  fn commit_rejects_zero_db_size() {
+    let fx = Fixture::new();
+    let mut wal = fx.open();
+    let err = wal.commit(&page(1), 0).unwrap_err();
+    assert!(matches!(err, WalError::Io(ref e) if e.kind() == io::ErrorKind::InvalidInput));
+    assert_eq!(wal.frame_count, 0);
+  }
+
+  #[test]
+  fn rollback_discards_uncommitted_new_pages() {
+    let fx = Fixture::new();
+    let mut wal = fx.open();
+    wal.append_frame(4, &page(1)).unwrap();
+    wal.append_frame(5, &page(2)).unwrap();
+    wal.rollback().unwrap();
+
+    assert!(wal.is_clean());
+    assert_eq!(fx.wal_len(), Wal::frame_offset(0));
+    let mut out = page(0);
+    assert!(!wal.read_page(4, &mut out).unwrap());
+    assert!(!wal.read_page(5, &mut out).unwrap());
+  }
+
+  #[test]
+  fn rollback_restores_previous_committed_version() {
+    let fx = Fixture::new();
+    let mut wal = fx.open();
+    commit_tx(&mut wal, &[(1, 0x01)], 0x10, 2);
+
+    wal.append_frame(1, &page(0x02)).unwrap();
+    wal.append_frame(2, &page(0x03)).unwrap();
+    wal.rollback().unwrap();
+
+    assert_eq!(fx.wal_len(), Wal::frame_offset(2));
+    let mut out = page(0);
+    assert!(wal.read_page(1, &mut out).unwrap());
+    assert_eq!(out, page(0x01));
+    assert!(!wal.read_page(2, &mut out).unwrap());
+  }
+
+  #[test]
+  fn can_write_again_after_rollback() {
+    let fx = Fixture::new();
+    let mut wal = fx.open();
+    commit_tx(&mut wal, &[(1, 1)], 2, 2);
+    wal.append_frame(1, &page(9)).unwrap();
+    wal.rollback().unwrap();
+    commit_tx(&mut wal, &[(1, 7)], 8, 2);
+
+    let mut out = page(0);
+    assert!(wal.read_page(1, &mut out).unwrap());
+    assert_eq!(out, page(7));
+  }
+
+  #[test]
+  fn checkpoint_on_empty_wal_is_noop() {
+    let fx = Fixture::new();
+    let mut wal = fx.open();
+    let salt = wal.salt;
+    wal.checkpoint(&fx.db).unwrap();
+    assert_eq!(wal.salt, salt);
+  }
+
+  #[test]
+  fn checkpoint_rejects_uncommitted_frames() {
+    let fx = Fixture::new();
+    let mut wal = fx.open();
+    wal.append_frame(1, &page(1)).unwrap();
+    assert!(matches!(
+      wal.checkpoint(&fx.db),
+      Err(WalError::UncommittedFrames)
+    ));
+  }
+
+  #[test]
+  fn checkpoint_copies_pages_to_db_and_resets_wal() {
+    let fx = Fixture::new();
+    let mut wal = fx.open();
+    commit_tx(&mut wal, &[(1, 0x11), (2, 0x22)], 0x99, 3);
+    let old_salt = wal.salt;
+
+    wal.checkpoint(&fx.db).unwrap();
+
+    assert_eq!(read_db_page(&fx.db, 0), page(0x99));
+    assert_eq!(read_db_page(&fx.db, 1), page(0x11));
+    assert_eq!(read_db_page(&fx.db, 2), page(0x22));
+    assert_eq!(db_len(&fx.db), 3 * PAGE_SIZE_USIZE as u64);
+
+    assert!(wal.is_clean());
+    assert_eq!(wal.frame_count, 0);
+    assert_eq!(wal.salt, old_salt.wrapping_add(1));
+    assert_eq!(fx.wal_len(), WAL_HEADER_LEN as u64);
+    let mut out = page(0);
+    assert!(!wal.read_page(1, &mut out).unwrap());
+  }
+
+  #[test]
+  fn checkpoint_uses_latest_version_of_each_page() {
+    let fx = Fixture::new();
+    let mut wal = fx.open();
+    commit_tx(&mut wal, &[(1, 0x01)], 0x10, 2);
+    commit_tx(&mut wal, &[(1, 0x02)], 0x20, 2);
+    wal.checkpoint(&fx.db).unwrap();
+
+    assert_eq!(read_db_page(&fx.db, 0), page(0x20));
+    assert_eq!(read_db_page(&fx.db, 1), page(0x02));
+  }
+
+  #[test]
+  fn checkpoint_truncates_db_to_committed_size() {
+    let fx = Fixture::new();
+    fx.db.set_len(10 * PAGE_SIZE_USIZE as u64).unwrap();
+    let mut wal = fx.open();
+    commit_tx(&mut wal, &[(1, 1)], 2, 2);
+    wal.checkpoint(&fx.db).unwrap();
+    assert_eq!(db_len(&fx.db), 2 * PAGE_SIZE_USIZE as u64);
+  }
+
+  #[test]
+  fn wal_is_usable_after_checkpoint() {
+    let fx = Fixture::new();
+    let mut wal = fx.open();
+    commit_tx(&mut wal, &[(1, 1)], 2, 2);
+    wal.checkpoint(&fx.db).unwrap();
+
+    commit_tx(&mut wal, &[(1, 5)], 6, 2);
+    let mut out = page(0);
+    assert!(wal.read_page(1, &mut out).unwrap());
+    assert_eq!(out, page(5));
+    wal.checkpoint(&fx.db).unwrap();
+    assert_eq!(read_db_page(&fx.db, 1), page(5));
+  }
+
+  #[test]
+  fn needs_checkpoint_respects_threshold_and_cleanliness() {
+    let fx = Fixture::new();
+    let mut wal = fx.open();
+    assert!(!wal.needs_checkpoint());
+
+    for i in 0..(CHECKPOINT_THRESHOLD - 1) {
+      wal.append_frame(1 + (i as u64 % 5), &page(i as u8)).unwrap();
+    }
+    wal.commit(&page(1), 6).unwrap();
+    assert_eq!(wal.committed_frames as usize, CHECKPOINT_THRESHOLD);
+    assert!(wal.needs_checkpoint());
+
+    wal.append_frame(1, &page(0)).unwrap();
+    assert!(!wal.needs_checkpoint());
+  }
+
+  #[test]
+  fn poisoned_wal_rejects_writes_and_checkpoints() {
+    let fx = Fixture::new();
+    let mut wal = fx.open();
+    commit_tx(&mut wal, &[(1, 1)], 2, 2);
+    wal.poisoned = true;
+
+    assert!(matches!(
+      wal.append_frame(1, &page(2)),
+      Err(WalError::Poisoned)
+    ));
+    assert!(matches!(
+      wal.commit(&page(2), 2),
+      Err(WalError::Poisoned)
+    ));
+    assert!(matches!(wal.checkpoint(&fx.db), Err(WalError::Poisoned)));
+  }
+
+  #[test]
+  fn reopen_recovers_committed_transactions_into_db() {
+    let fx = Fixture::new();
+    {
+      let mut wal = fx.open();
+      commit_tx(&mut wal, &[(1, 0x11), (2, 0x22)], 0x99, 3);
+    }
+    let wal = fx.open();
+
+    assert_eq!(read_db_page(&fx.db, 0), page(0x99));
+    assert_eq!(read_db_page(&fx.db, 1), page(0x11));
+    assert_eq!(read_db_page(&fx.db, 2), page(0x22));
+    assert_eq!(db_len(&fx.db), 3 * PAGE_SIZE_USIZE as u64);
+    assert!(wal.is_clean());
+    assert_eq!(fx.wal_len(), WAL_HEADER_LEN as u64);
+  }
+
+  #[test]
+  fn recovery_discards_uncommitted_tail() {
+    let fx = Fixture::new();
+    {
+      let mut wal = fx.open();
+      commit_tx(&mut wal, &[(1, 0x11)], 0x10, 2);
+      wal.append_frame(1, &page(0xEE)).unwrap();
+      wal.append_frame(2, &page(0xEF)).unwrap();
+    }
+    let _wal = fx.open();
+
+    assert_eq!(read_db_page(&fx.db, 1), page(0x11));
+    assert_eq!(db_len(&fx.db), 2 * PAGE_SIZE_USIZE as u64);
+  }
+
+  #[test]
+  fn recovery_ignores_partial_trailing_frame() {
+    let fx = Fixture::new();
+    {
+      let mut wal = fx.open();
+      commit_tx(&mut wal, &[(1, 0x11)], 0x10, 2);
+    }
+    let f = File::options().write(true).open(fx.wal_path()).unwrap();
+    let end = fx.wal_len();
+    f.write_all_at(&[0xAA; 100], end).unwrap();
+    drop(f);
+
+    let _wal = fx.open();
+    assert_eq!(read_db_page(&fx.db, 1), page(0x11));
+    assert_eq!(read_db_page(&fx.db, 0), page(0x10));
+  }
+
+  #[test]
+  fn recovery_stops_at_corrupt_frame_and_keeps_earlier_commits() {
+    let fx = Fixture::new();
+    {
+      let mut wal = fx.open();
+      commit_tx(&mut wal, &[(1, 0x01)], 0x10, 2);
+      commit_tx(&mut wal, &[(1, 0x02)], 0x20, 2);
+    }
+    corrupt_byte(
+      &fx.wal_path(),
+      Wal::frame_offset(2) + FRAME_HEADER_LEN as u64 + 10,
+    );
+
+    let _wal = fx.open();
+    assert_eq!(read_db_page(&fx.db, 1), page(0x01));
+    assert_eq!(read_db_page(&fx.db, 0), page(0x10));
+  }
+
+  #[test]
+  fn recovery_drops_whole_transaction_if_commit_frame_is_corrupt() {
+    let fx = Fixture::new();
+    {
+      let mut wal = fx.open();
+      commit_tx(&mut wal, &[(1, 0x01)], 0x10, 2);
+      commit_tx(&mut wal, &[(1, 0x02)], 0x20, 2);
+    }
+    corrupt_byte(
+      &fx.wal_path(),
+      Wal::frame_offset(3) + FRAME_HEADER_LEN as u64 + 10,
+    );
+
+    let _wal = fx.open();
+    assert_eq!(read_db_page(&fx.db, 1), page(0x01));
+    assert_eq!(read_db_page(&fx.db, 0), page(0x10));
+  }
+
+  #[test]
+  fn recovery_rejects_frames_from_old_generation_after_salt_change() {
+    let fx = Fixture::new();
+    let stale_frames;
+    {
+      let mut wal = fx.open();
+      commit_tx(&mut wal, &[(1, 0x01)], 0x10, 2);
+      stale_frames = fs::read(fx.wal_path()).unwrap()[WAL_HEADER_LEN..].to_vec();
+      wal.checkpoint(&fx.db).unwrap();
+    }
+    let mut bytes = fs::read(fx.wal_path()).unwrap();
+    bytes.extend_from_slice(&stale_frames);
+    fs::write(fx.wal_path(), &bytes).unwrap();
+    fx.db.write_all_at(&page(0x77), PAGE_SIZE_USIZE as u64).unwrap();
+
+    let _wal = fx.open();
+    assert_eq!(read_db_page(&fx.db, 1), page(0x77));
+  }
+
+  #[test]
+  fn close_rolls_back_uncommitted_and_checkpoints_committed() {
+    let fx = Fixture::new();
+    let mut wal = fx.open();
+    commit_tx(&mut wal, &[(1, 0x11)], 0x10, 2);
+    wal.append_frame(1, &page(0xEE)).unwrap();
+    wal.close(&fx.db).unwrap();
+
+    assert_eq!(read_db_page(&fx.db, 1), page(0x11));
+    assert_eq!(read_db_page(&fx.db, 0), page(0x10));
+    assert_eq!(fx.wal_len(), WAL_HEADER_LEN as u64);
+  }
+
+  #[test]
+  fn close_on_clean_empty_wal_succeeds() {
+    let fx = Fixture::new();
+    let mut wal = fx.open();
+    wal.close(&fx.db).unwrap();
+  }
+
+  #[test]
+  fn recovery_is_idempotent_after_crash_during_checkpoint() {
+    let fx = Fixture::new();
+    let pre_checkpoint_wal;
+    {
+      let mut wal = fx.open();
+      commit_tx(&mut wal, &[(1, 0x11), (2, 0x22)], 0x99, 3);
+      commit_tx(&mut wal, &[(1, 0x33)], 0x77, 3);
+      pre_checkpoint_wal = fs::read(fx.wal_path()).unwrap();
+
+      wal.checkpoint(&fx.db).unwrap();
+    }
+
+    fs::write(fx.wal_path(), &pre_checkpoint_wal).unwrap();
+
+    let wal = fx.open();
+    assert_eq!(read_db_page(&fx.db, 0), page(0x77));
+    assert_eq!(read_db_page(&fx.db, 1), page(0x33));
+    assert_eq!(read_db_page(&fx.db, 2), page(0x22));
+    assert_eq!(db_len(&fx.db), 3 * PAGE_SIZE_USIZE as u64);
+    assert!(wal.is_clean());
+    assert_eq!(fx.wal_len(), WAL_HEADER_LEN as u64);
+  }
+}
