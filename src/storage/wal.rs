@@ -4,7 +4,7 @@ use crate::storage::paging::pager::PAGE_SIZE_USIZE;
 
 const WAL_MAGIC: &[u8; 8] = b"TINYWAL0";
 const WAL_VERSION: u32 = 1;
-const WAL_HEADER_LEN: usize  = 32;
+const WAL_HEADER_LEN: usize = 32;
 const FRAME_HEADER_LEN: usize = 24;
 const FRAME_SIZE: usize = FRAME_HEADER_LEN + PAGE_SIZE_USIZE;
 const CHECKPOINT_THRESHOLD: usize = 1000;
@@ -79,9 +79,9 @@ impl From<io::Error> for WalError {
  *  0         4         8
  */
 struct FrameHeader {
-  page_id: u64,      // 00..08 (8 bytes)
-  commit_size: u64,  // 08..16 (8 bytes)
-  checksum: u64,     // 16..24 (8 bytes)
+  page_id: u64,     // 00..08 (8 bytes)
+  commit_size: u64, // 08..16 (8 bytes)
+  checksum: u64,    // 16..24 (8 bytes)
 }
 
 pub struct Wal {
@@ -140,14 +140,14 @@ impl Wal {
   fn chain_checksum(prev: u64, page_id: u64, commit_size: u64, data: &[u8]) -> u64 {
     let h = Self::hash64(prev, &page_id.to_le_bytes());
     let h = Self::hash64(h, &commit_size.to_le_bytes());
-    
+
     Self::hash64(h, data)
   }
 
   fn frame_offset(n: u32) -> u64 {
     let header = WAL_HEADER_LEN as u64;
     let frame_sz = FRAME_SIZE as u64;
-    
+
     header + (n as u64) * frame_sz
   }
 
@@ -168,22 +168,22 @@ impl Wal {
     dir.sync_all()?;
     Ok(())
   }
-  
+
   fn init_generation(&mut self, salt: u64) -> Result<()> {
     let page_size: u32 = PAGE_SIZE_USIZE
       .try_into()
       .expect("page size exceeds u32::MAX");
-    
+
     let mut header = Vec::with_capacity(WAL_HEADER_LEN);
     header.extend_from_slice(WAL_MAGIC);
     header.extend_from_slice(&WAL_VERSION.to_le_bytes());
     header.extend_from_slice(&page_size.to_le_bytes());
     header.extend_from_slice(&salt.to_le_bytes());
-    
+
     let header_checksum = Self::hash64(0, &header);
     header.extend_from_slice(&header_checksum.to_le_bytes());
     debug_assert_eq!(header.len(), WAL_HEADER_LEN);
-    
+
     self.file.set_len(0)?;
     self.file.write_all_at(&header, 0)?;
     self.file.sync_all()?;
@@ -198,7 +198,7 @@ impl Wal {
     self.committed_db_size = 0;
     self.pending_undo.clear();
     self.poisoned = false;
-    
+
     Ok(())
   }
 
@@ -214,10 +214,12 @@ impl Wal {
     let h = FrameHeader {
       page_id: u64::from_le_bytes(buf[0..8].try_into().unwrap()),
       commit_size: u64::from_le_bytes(buf[8..16].try_into().unwrap()),
-      checksum: u64::from_le_bytes(buf[16..24].try_into().unwrap())
+      checksum: u64::from_le_bytes(buf[16..24].try_into().unwrap()),
     };
 
-    if Self::chain_checksum(prev, h.page_id, h.commit_size, &buf[FRAME_HEADER_LEN..]) != h.checksum {
+    if Self::chain_checksum(prev, h.page_id, h.commit_size, &buf[FRAME_HEADER_LEN..])
+      != h.checksum
+    {
       return Ok(None);
     }
 
@@ -226,11 +228,12 @@ impl Wal {
 
   fn read_frame_data(&self, n: u32, out: &mut [u8; PAGE_SIZE_USIZE]) -> Result<()> {
     let offset = Self::frame_offset(n);
-    self.file.read_exact_at(out, offset + FRAME_HEADER_LEN as u64)?;
-    
+    self.file
+      .read_exact_at(out, offset + FRAME_HEADER_LEN as u64)?;
+
     Ok(())
   }
-  
+
   pub fn open(path: impl AsRef<Path>, db: &File) -> Result<Self> {
     let path = path.as_ref();
     let existed = fs::metadata(path).is_ok();
@@ -244,7 +247,7 @@ impl Wal {
     if !existed {
       Self::sync_parent_dir(path)?;
     }
-    
+
     let mut wal = Self {
       file,
       salt: 0,
@@ -264,7 +267,7 @@ impl Wal {
       Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => true,
       Err(e) => return Err(e.into()),
     };
-    
+
     if torn_header {
       wal.init_generation(Self::random_salt())?;
     } else {
@@ -294,7 +297,7 @@ impl Wal {
       }
     }
     wal.recover(db)?;
-    
+
     Ok(wal)
   }
 
@@ -315,7 +318,7 @@ impl Wal {
       let Some(h) = self.read_frame(n, prev)? else {
         break;
       };
-      
+
       prev = h.checksum;
       staged_map.insert(h.page_id, n);
       n += 1;
@@ -344,13 +347,13 @@ impl Wal {
 
     Ok(())
   }
-  
+
   pub fn read_page(&self, page_id: u64, out: &mut [u8; PAGE_SIZE_USIZE]) -> Result<bool> {
     let Some(&frame_idx) = self.index.get(&page_id) else {
       return Ok(false);
     };
     self.read_frame_data(frame_idx, out)?;
-    
+
     Ok(true)
   }
 
@@ -380,7 +383,7 @@ impl Wal {
     self.pending_undo.push((page_id, prev_entry));
     self.frame_count = n + 1;
     self.last_checksum = cs;
-    
+
     Ok(())
   }
 
@@ -395,7 +398,7 @@ impl Wal {
         "commit db_size must be non-zero",
       )));
     }
-    
+
     self.write_frame(0, header_page, db_size)?;
 
     if let Err(e) = self.file.sync_all() {
@@ -407,15 +410,19 @@ impl Wal {
     self.committed_checksum = self.last_checksum;
     self.committed_db_size = db_size;
     self.pending_undo.clear();
-    
+
     Ok(())
   }
 
   pub fn rollback(&mut self) -> Result<()> {
     for (page_id, old) in self.pending_undo.drain(..).rev() {
       match old {
-        Some(frame) => { self.index.insert(page_id, frame); }
-        None => { self.index.remove(&page_id); }
+        Some(frame) => {
+          self.index.insert(page_id, frame);
+        }
+        None => {
+          self.index.remove(&page_id);
+        }
       }
     }
 
@@ -423,7 +430,7 @@ impl Wal {
     self.last_checksum = self.committed_checksum;
     let valid_end = Self::frame_offset(self.committed_frames);
     self.file.set_len(valid_end)?;
-    
+
     Ok(())
   }
 
@@ -434,7 +441,7 @@ impl Wal {
   pub fn needs_checkpoint(&self) -> bool {
     self.is_clean() && (self.committed_frames as usize) >= CHECKPOINT_THRESHOLD
   }
-  
+
   pub fn checkpoint(&mut self, db: &File) -> Result<()> {
     if self.poisoned {
       return Err(WalError::Poisoned);
@@ -447,7 +454,7 @@ impl Wal {
     }
 
     let mut buf = [0u8; PAGE_SIZE_USIZE];
-    
+
     let page_ids: BTreeSet<u64> = self.index.keys().copied().collect();
     for page_id in page_ids {
       let frame_idx = self.index[&page_id];
@@ -463,7 +470,7 @@ impl Wal {
 
     let next_salt = self.salt.wrapping_add(1);
     self.init_generation(next_salt)?;
-    
+
     Ok(())
   }
 
@@ -488,7 +495,8 @@ mod tests {
   impl TempDir {
     fn new() -> Self {
       let id = COUNTER.fetch_add(1, Ordering::SeqCst);
-      let p = std::env::temp_dir().join(format!("tinywal-test-{}-{}", std::process::id(), id));
+      let p =
+        std::env::temp_dir().join(format!("tinywal-test-{}-{}", std::process::id(), id));
       fs::create_dir_all(&p).unwrap();
       TempDir(p)
     }
@@ -537,7 +545,8 @@ mod tests {
 
   fn read_db_page(db: &File, id: u64) -> [u8; PAGE_SIZE_USIZE] {
     let mut buf = [0u8; PAGE_SIZE_USIZE];
-    db.read_exact_at(&mut buf, id * PAGE_SIZE_USIZE as u64).unwrap();
+    db.read_exact_at(&mut buf, id * PAGE_SIZE_USIZE as u64)
+      .unwrap();
     buf
   }
 
@@ -632,7 +641,10 @@ mod tests {
 
     let bytes = fs::read(fx.wal_path()).unwrap();
     assert_eq!(&bytes[0..8], WAL_MAGIC);
-    assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), WAL_VERSION);
+    assert_eq!(
+      u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+      WAL_VERSION
+    );
     assert_eq!(
       u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize,
       PAGE_SIZE_USIZE
@@ -653,7 +665,10 @@ mod tests {
   #[test]
   fn open_rejects_bad_magic() {
     let fx = Fixture::new();
-    fs::write(fx.wal_path(), make_header(b"NOTAWAL!", WAL_VERSION, PAGE_SIZE_USIZE as u32, 1))
+    fs::write(
+      fx.wal_path(),
+      make_header(b"NOTAWAL!", WAL_VERSION, PAGE_SIZE_USIZE as u32, 1),
+    )
       .unwrap();
     assert!(matches!(
       Wal::open(fx.wal_path(), &fx.db),
@@ -664,7 +679,11 @@ mod tests {
   #[test]
   fn open_rejects_unsupported_version() {
     let fx = Fixture::new();
-    fs::write(fx.wal_path(), make_header(WAL_MAGIC, 99, PAGE_SIZE_USIZE as u32, 1)).unwrap();
+    fs::write(
+      fx.wal_path(),
+      make_header(WAL_MAGIC, 99, PAGE_SIZE_USIZE as u32, 1),
+    )
+      .unwrap();
     assert!(matches!(
       Wal::open(fx.wal_path(), &fx.db),
       Err(WalError::UnsupportedVersion(99))
@@ -905,7 +924,8 @@ mod tests {
     assert!(!wal.needs_checkpoint());
 
     for i in 0..(CHECKPOINT_THRESHOLD - 1) {
-      wal.append_frame(1 + (i as u64 % 5), &page(i as u8)).unwrap();
+      wal.append_frame(1 + (i as u64 % 5), &page(i as u8))
+        .unwrap();
     }
     wal.commit(&page(1), 6).unwrap();
     assert_eq!(wal.committed_frames as usize, CHECKPOINT_THRESHOLD);
@@ -926,10 +946,7 @@ mod tests {
       wal.append_frame(1, &page(2)),
       Err(WalError::Poisoned)
     ));
-    assert!(matches!(
-      wal.commit(&page(2), 2),
-      Err(WalError::Poisoned)
-    ));
+    assert!(matches!(wal.commit(&page(2), 2), Err(WalError::Poisoned)));
     assert!(matches!(wal.checkpoint(&fx.db), Err(WalError::Poisoned)));
   }
 
@@ -1031,7 +1048,9 @@ mod tests {
     let mut bytes = fs::read(fx.wal_path()).unwrap();
     bytes.extend_from_slice(&stale_frames);
     fs::write(fx.wal_path(), &bytes).unwrap();
-    fx.db.write_all_at(&page(0x77), PAGE_SIZE_USIZE as u64).unwrap();
+    fx.db
+      .write_all_at(&page(0x77), PAGE_SIZE_USIZE as u64)
+      .unwrap();
 
     let _wal = fx.open();
     assert_eq!(read_db_page(&fx.db, 1), page(0x77));

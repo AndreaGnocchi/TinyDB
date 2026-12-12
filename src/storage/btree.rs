@@ -18,7 +18,7 @@ const MIN_FILL: usize = PAGE_SIZE_USIZE / 4;
 #[derive(Debug)]
 pub enum BTreeError {
   Pager(PagerError),
-  Pool(PoolError), 
+  Pool(PoolError),
   KeyTooLarge { len: usize, max: usize },
   ValueTooLarge { len: usize, max: usize },
   CorruptNode { page_id: u64, reason: &'static str },
@@ -388,7 +388,24 @@ impl BTree {
     }
   }
 
+  fn finish<T>(pool: &mut BufferPool, result: Result<T>) -> Result<T> {
+    let result = result.and_then(|value| {
+      pool.commit()?;
+      Ok(value)
+    });
+    if result.is_err() {
+      let _ = pool.rollback();
+    }
+
+    result
+  }
+
   pub fn create(pool: &mut BufferPool) -> Result<Self> {
+    let tree = Self::create_uncommitted(pool);
+    Self::finish(pool, tree)
+  }
+
+  fn create_uncommitted(pool: &mut BufferPool) -> Result<Self> {
     let root = pool.allocate_page()?;
     pool.write_page(
       root,
@@ -409,17 +426,23 @@ impl BTree {
   pub fn open_or_create_catalog(pool: &mut BufferPool) -> Result<Self> {
     let catalog_root = pool.header().catalog_root;
     if catalog_root == NO_PAGE {
-      let mut tree = Self::create(pool)?;
-      tree.is_catalog = true;
-      pool.set_catalog_root(tree.root)?;
-      Ok(tree)
+      let tree = Self::create_uncommitted(pool).and_then(|mut tree| {
+        tree.is_catalog = true;
+        pool.set_catalog_root(tree.root)?;
+        Ok(tree)
+      });
+      Self::finish(pool, tree)
     } else {
-      Ok(Self { root: catalog_root, is_catalog: true })
+      Ok(Self {
+        root: catalog_root,
+        is_catalog: true,
+      })
     }
   }
 
   pub fn save_catalog_root(&self, pool: &mut BufferPool) -> Result<()> {
-    Ok(pool.set_catalog_root(self.root)?)
+    let saved = pool.set_catalog_root(self.root).map_err(BTreeError::from);
+    Self::finish(pool, saved)
   }
 
   pub fn root(&self) -> u64 {
@@ -430,10 +453,10 @@ impl BTree {
     let old = self.root;
     self.root = new_root;
     if self.is_catalog
-      && let Err(e) = self.save_catalog_root(pool)
+      && let Err(e) = pool.set_catalog_root(new_root)
     {
       self.root = old;
-      return Err(e);
+      return Err(e.into());
     }
     Ok(())
   }
@@ -476,6 +499,22 @@ impl BTree {
     check_key(key.len())?;
     check_value(value.len())?;
 
+    let saved_root = self.root;
+    let result = self.insert_uncommitted(pool, key, value);
+    let result = Self::finish(pool, result);
+    if result.is_err() {
+      self.root = saved_root;
+    }
+
+    result
+  }
+
+  fn insert_uncommitted(
+    &mut self,
+    pool: &mut BufferPool,
+    key: &[u8],
+    value: &[u8],
+  ) -> Result<Option<Vec<u8>>> {
     let root = self.root;
     let (old, split) = Self::insert_rec(pool, root, key, value)?;
     if let Some((sep, right)) = split {
@@ -552,6 +591,17 @@ impl BTree {
       return Ok(None);
     }
 
+    let saved_root = self.root;
+    let result = self.delete_uncommitted(pool, key);
+    let result = Self::finish(pool, result);
+    if result.is_err() {
+      self.root = saved_root;
+    }
+
+    result
+  }
+
+  fn delete_uncommitted(&mut self, pool: &mut BufferPool, key: &[u8]) -> Result<Option<Vec<u8>>> {
     let root = self.root;
     let (old, _, promoted) = Self::delete_rec(pool, root, key)?;
     if let Some((promoted_key, right_page_id)) = promoted {
@@ -924,6 +974,7 @@ mod tests {
   impl Drop for TempDb {
     fn drop(&mut self) {
       let _ = std::fs::remove_file(&self.0);
+      let _ = std::fs::remove_file(Pager::wal_path(&self.0));
     }
   }
 
@@ -932,7 +983,7 @@ mod tests {
     let tree = BTree::create(&mut pool).unwrap();
     (pool, tree)
   }
-  
+
   fn new_pool() -> BufferPool {
     TempDb::new().open()
   }
@@ -1120,10 +1171,7 @@ mod tests {
       Some(b"one".to_vec())
     );
     assert_eq!(tree.get(&mut pool, b"k").unwrap(), Some(b"two".to_vec()));
-    assert_eq!(
-      tree.delete(&mut pool, b"k").unwrap(),
-      Some(b"two".to_vec())
-    );
+    assert_eq!(tree.delete(&mut pool, b"k").unwrap(), Some(b"two".to_vec()));
     assert_eq!(tree.get(&mut pool, b"k").unwrap(), None);
   }
 
@@ -1283,7 +1331,7 @@ mod tests {
       for i in 0..300 {
         tree.insert(&mut pool, &key(i), &[i as u8; 200]).unwrap();
       }
-      pool.sync().unwrap();
+      pool.commit().unwrap();
     }
 
     let mut pool = db.open();
@@ -1356,9 +1404,111 @@ mod tests {
     }
     assert_eq!(tree.check(&mut pool).unwrap().entries, 400);
     for i in 0..400 {
-      assert_eq!(tree.get(&mut pool, &key(i)).unwrap(), Some(vec![i as u8; 200]));
+      assert_eq!(
+        tree.get(&mut pool, &key(i)).unwrap(),
+        Some(vec![i as u8; 200])
+      );
     }
     assert!(pool.frames.iter().all(|f| f.pin_count == 0));
+  }
+
+  #[test]
+  fn committed_operations_survive_a_crash() {
+    let db = TempDb::new();
+    {
+      let mut pool = db.open();
+      let mut tree = BTree::open_or_create_catalog(&mut pool).unwrap();
+      for i in 0..300 {
+        tree.insert(&mut pool, &key(i), &[i as u8; 200]).unwrap();
+      }
+      for i in (0..300).step_by(3) {
+        tree.delete(&mut pool, &key(i)).unwrap();
+      }
+      std::mem::forget(pool);
+    }
+
+    let mut pool = db.open();
+    let tree = BTree::open_or_create_catalog(&mut pool).unwrap();
+    assert_eq!(tree.check(&mut pool).unwrap().entries, 200);
+    for i in 0..300 {
+      let expected = (i % 3 != 0).then(|| vec![i as u8; 200]);
+      assert_eq!(tree.get(&mut pool, &key(i)).unwrap(), expected);
+    }
+  }
+
+  #[test]
+  fn unfinished_operation_is_not_visible_after_a_crash() {
+    let db = TempDb::new();
+    {
+      let mut pool = db.open();
+      let mut tree = BTree::open_or_create_catalog(&mut pool).unwrap();
+      for i in 0..50 {
+        tree.insert(&mut pool, &key(i), &[1; 100]).unwrap();
+      }
+
+      let root = tree.root();
+      let junk = pool.allocate_page().unwrap();
+      pool.write_page(junk, &[0xEE; PAGE_SIZE_USIZE]).unwrap();
+      pool.write_page(root, &[0xEE; PAGE_SIZE_USIZE]).unwrap();
+      pool.flush_all().unwrap();
+      std::mem::forget(pool);
+    }
+
+    let mut pool = db.open();
+    let tree = BTree::open_or_create_catalog(&mut pool).unwrap();
+    assert_eq!(tree.check(&mut pool).unwrap().entries, 50);
+  }
+
+  #[test]
+  fn failed_operation_is_rolled_back_completely() {
+    let (mut pool, mut tree) = setup();
+    for i in 0..200 {
+      tree.insert(&mut pool, &key(i), &[7; 150]).unwrap();
+    }
+    let root = tree.root();
+    let pages = pool.num_pages();
+    let stats = tree.check(&mut pool).unwrap();
+
+    pool.pager.header.version = 99;
+    assert!(tree.insert(&mut pool, &key(1000), &[1; 150]).is_err());
+    pool.pager.header.version = 99;
+    assert!(tree.delete(&mut pool, &key(5)).is_err());
+
+    assert_eq!(tree.root(), root);
+    assert_eq!(pool.num_pages(), pages);
+    assert_eq!(
+      pool.header().version,
+      1,
+      "rollback reloads the committed header"
+    );
+    assert_eq!(tree.get(&mut pool, &key(1000)).unwrap(), None);
+    assert_eq!(tree.get(&mut pool, &key(5)).unwrap(), Some(vec![7; 150]));
+    assert_eq!(tree.check(&mut pool).unwrap().entries, stats.entries);
+
+    tree.insert(&mut pool, &key(1000), &[1; 150]).unwrap();
+    assert_eq!(tree.get(&mut pool, &key(1000)).unwrap(), Some(vec![1; 150]));
+  }
+
+  #[test]
+  fn failed_root_split_restores_the_catalog_root() {
+    let db = TempDb::new();
+    let mut pool = db.open();
+    let mut tree = BTree::open_or_create_catalog(&mut pool).unwrap();
+    let root = tree.root();
+
+    let mut i = 0;
+    while tree.root() == root {
+      tree.insert(&mut pool, &key(i), &[3; 200]).unwrap();
+      i += 1;
+    }
+    let grown_root = tree.root();
+
+    pool.pager.header.version = 99;
+    let before = tree.check(&mut pool).unwrap().entries;
+    assert!(tree.insert(&mut pool, &key(5000), &[3; 200]).is_err());
+    assert_eq!(tree.root(), grown_root);
+    assert_eq!(pool.header().catalog_root, grown_root);
+    assert_eq!(tree.check(&mut pool).unwrap().entries, before);
   }
 
   #[test]

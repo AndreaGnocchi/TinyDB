@@ -1,4 +1,6 @@
-use std::{error::Error, fmt, fs::File, io::{self, Read, Seek, Write}, path::Path};
+use std::{error::Error, fmt, fs::File, io, os::unix::fs::FileExt, path::{Path, PathBuf}};
+
+use crate::storage::wal::{Wal, WalError};
 
 const PAGE_SIZE: u64 = 4096;
 pub const PAGE_SIZE_USIZE: usize = PAGE_SIZE as usize;
@@ -24,6 +26,7 @@ pub const NO_PAGE: u64 = 0;
  *  0         4         8
  */
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DbHeader {
   pub magic: [u8; 8],     // 00..08 (8 bytes)
   pub version: u32,       // 08..12 (4 bytes)
@@ -102,6 +105,8 @@ pub struct Pager {
   pub fd: File,
   pub file_len: u64,
   pub header: DbHeader,
+  committed_header: DbHeader,
+  pub wal: Wal,
 }
 
 #[derive(Debug)]
@@ -113,6 +118,7 @@ pub enum PagerError {
   ReservedPageZero,
   CorruptFreelist { page_id: u64 },
   DoubleFree { page_id: u64 },
+  Wal(WalError),
 }
 
 impl fmt::Display for PagerError {
@@ -145,6 +151,7 @@ impl fmt::Display for PagerError {
       PagerError::DoubleFree { page_id } => {
         write!(f, "double free: page {page_id} is already in freelist")
       }
+      PagerError::Wal(error) => write!(f, "WAL error: {error}"),
     }
   }
 }
@@ -152,6 +159,7 @@ impl Error for PagerError {
   fn source(&self) -> Option<&(dyn Error + 'static)> {
     match self {
       PagerError::Io(err) => Some(err),
+      PagerError::Wal(err) => Some(err),
       _ => None,
     }
   }
@@ -163,17 +171,32 @@ impl From<io::Error> for PagerError {
   }
 }
 
+impl From<WalError> for PagerError {
+  fn from(err: WalError) -> Self {
+    Self::Wal(err)
+  }
+}
+
 pub type Result<T> = std::result::Result<T, PagerError>;
 
 impl Pager {
+  pub fn wal_path(db_path: &Path) -> PathBuf {
+    let mut path = db_path.as_os_str().to_owned();
+    path.push(".wal");
+    PathBuf::from(path)
+  }
+
   pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-    let mut fd = File::options()
+    let path = path.as_ref();
+    let fd = File::options()
       .read(true)
       .write(true)
       .create(true)
       .truncate(false)
       .open(path)?;
 
+    let wal = Wal::open(Self::wal_path(path), &fd)?;
+    
     let file_len = fd.metadata()?.len();
     if file_len % PAGE_SIZE != 0 {
       return Err(PagerError::InvalidPageSize {
@@ -187,27 +210,24 @@ impl Pager {
       let mut page0 = [0u8; PAGE_SIZE_USIZE];
       page0[..HEADER_LEN].copy_from_slice(&header.to_bytes());
 
-      fd.seek(io::SeekFrom::Start(0))?;
-      fd.write_all(&page0)?;
+      fd.write_all_at(&page0, 0)?;
+      fd.sync_all()?;
 
       return Ok(Self {
         fd,
         file_len: PAGE_SIZE,
+        committed_header: header.clone(),
         header,
+        wal,
       });
     }
 
     let mut raw_header = [0u8; HEADER_LEN];
-    fd.seek(io::SeekFrom::Start(0))?;
-    fd.read_exact(&mut raw_header)?;
+    fd.read_exact_at(&mut raw_header, 0)?;
 
     let header = DbHeader::from_bytes(&raw_header)?;
     let actual_pages = file_len.div_ceil(PAGE_SIZE);
 
-    // NOTE: a crash between extending the file and rewriting the header leaves
-    // page_count != actual_pages, and we reject the file here. This window is
-    // covered later by the WAL: the file and header only change together at
-    // checkpoint, and recovery replays committed frames before this check runs.
     if header.page_count != actual_pages {
       return Err(PagerError::CorruptHeader);
     }
@@ -215,7 +235,9 @@ impl Pager {
     Ok(Self {
       fd,
       file_len,
+      committed_header: header.clone(),
       header,
+      wal,
     })
   }
 
@@ -255,9 +277,10 @@ impl Pager {
 
   pub fn read_page(&mut self, page_id: u64, buf: &mut [u8; PAGE_SIZE_USIZE]) -> Result<()> {
     let offset = self.page_offset(page_id)?;
-
-    self.fd.seek(io::SeekFrom::Start(offset))?;
-    self.fd.read_exact(buf)?;
+    if self.wal.read_page(page_id, buf)? {
+      return Ok(());
+    }
+    self.fd.read_exact_at(buf, offset)?;
 
     Ok(())
   }
@@ -266,10 +289,8 @@ impl Pager {
     if page_id == 0 {
       return Err(PagerError::ReservedPageZero);
     }
-    let offset = self.page_offset(page_id)?;
-
-    self.fd.seek(io::SeekFrom::Start(offset))?;
-    self.fd.write_all(buf)?;
+    self.check_page_id(page_id)?;
+    self.wal.append_frame(page_id, buf)?;
 
     Ok(())
   }
@@ -292,12 +313,14 @@ impl Pager {
       }
 
       self.header.freelist_head = next;
-      if let Err(e) = self.write_header() {
+      let reused = self
+        .check_header()
+        .and_then(|_| self.write_page(head, &[0u8; PAGE_SIZE_USIZE]));
+      if let Err(e) = reused {
         self.header.freelist_head = head;
         return Err(e);
       }
 
-      self.write_page(head, &[0u8; PAGE_SIZE_USIZE])?;
       return Ok(head);
     }
 
@@ -311,41 +334,82 @@ impl Pager {
         page_count: page_id,
       })?;
 
-    self.fd.set_len(new_len)?;
     self.file_len = new_len;
     self.header.page_count += 1;
-
-    if let Err(e) = self.write_header() {
+    let extended = self
+      .check_header()
+      .and_then(|_| Ok(self.wal.append_frame(page_id, &[0u8; PAGE_SIZE_USIZE])?));
+    if let Err(e) = extended {
       self.header.page_count -= 1;
       self.file_len = old_len;
-      let _ = self.fd.set_len(old_len);
       return Err(e);
     }
 
     Ok(page_id)
   }
 
-  pub fn sync(&self) -> Result<()> {
-    self.fd.sync_all()?;
-
-    Ok(())
-  }
-
   pub fn header(&self) -> &DbHeader {
     &self.header
   }
 
-  pub fn write_header(&mut self) -> Result<()> {
-    let actual_pages = self.num_pages();
-    if self.header.page_count != actual_pages {
+  fn check_header(&self) -> Result<()> {
+    if self.header.page_count != self.num_pages() {
       return Err(PagerError::CorruptHeader);
     }
-    self.header.validate()?;
 
-    self.fd.seek(io::SeekFrom::Start(0))?;
-    self.fd.write_all(&self.header.to_bytes())?;
+    self.header.validate()
+  }
+
+  pub fn set_catalog_root(&mut self, root: u64) -> Result<()> {
+    let old = self.header.catalog_root;
+    self.header.catalog_root = root;
+    if let Err(e) = self.check_header() {
+      self.header.catalog_root = old;
+      return Err(e);
+    }
 
     Ok(())
+  }
+
+  pub fn commit(&mut self) -> Result<()> {
+    if self.wal.is_clean() && self.header == self.committed_header {
+      return Ok(());
+    }
+    self.check_header()?;
+
+    let mut page0 = [0u8; PAGE_SIZE_USIZE];
+    page0[..HEADER_LEN].copy_from_slice(&self.header.to_bytes());
+    self.wal.commit(&page0, self.header.page_count)?;
+    self.committed_header = self.header.clone();
+
+    if self.wal.needs_checkpoint() {
+      let _ = self.wal.checkpoint(&self.fd);
+    }
+
+    Ok(())
+  }
+
+  pub fn rollback(&mut self) -> Result<()> {
+    self.wal.rollback()?;
+
+    let mut page0 = [0u8; PAGE_SIZE_USIZE];
+    self.file_len = PAGE_SIZE;
+    self.read_page(0, &mut page0)?;
+    let header = DbHeader::from_bytes(page0[..HEADER_LEN].try_into().unwrap())?;
+
+    self.file_len = header.page_count * PAGE_SIZE;
+    self.committed_header = header.clone();
+    self.header = header;
+
+    Ok(())
+  }
+
+  pub fn checkpoint(&mut self) -> Result<()> {
+    Ok(self.wal.checkpoint(&self.fd)?)
+  }
+
+  pub fn close(&mut self) -> Result<()> {
+    Ok(self.wal.close(&self.fd)?)
   }
 
   pub fn free_page(&mut self, page_id: u64) -> Result<()> {
@@ -375,10 +439,12 @@ impl Pager {
 
     let mut buf = [0u8; PAGE_SIZE_USIZE];
     buf[0..8].copy_from_slice(&old_head.to_le_bytes());
-    self.write_page(page_id, &buf)?;
 
     self.header.freelist_head = page_id;
-    if let Err(e) = self.write_header() {
+    let freed = self
+      .check_header()
+      .and_then(|_| self.write_page(page_id, &buf));
+    if let Err(e) = freed {
       self.header.freelist_head = old_head;
       return Err(e);
     }
@@ -420,6 +486,7 @@ mod tests {
   impl Drop for TempDb {
     fn drop(&mut self) {
       let _ = fs::remove_file(&self.0);
+      let _ = fs::remove_file(Pager::wal_path(&self.0));
     }
   }
 
@@ -535,7 +602,7 @@ mod tests {
       let mut pager = with_pages(&db, 2);
       pager.write_page(1, &page(0x11)).unwrap();
       pager.write_page(2, &page(0x22)).unwrap();
-      pager.sync().unwrap();
+      pager.commit().unwrap();
     }
     let mut pager = db.open().unwrap();
     assert_eq!(pager.num_pages(), 3);
@@ -583,8 +650,14 @@ mod tests {
   fn allocate_extends_file_with_zeroed_pages() {
     let db = TempDb::new();
     let mut pager = with_pages(&db, 3);
-    assert_eq!(db.len(), 4 * PAGE_SIZE);
+    assert_eq!(pager.len(), 4 * PAGE_SIZE);
     assert_eq!(pager.header().page_count, 4);
+    assert_eq!(read(&mut pager, 3), page(0));
+    assert_eq!(db.len(), PAGE_SIZE, "the file only grows at checkpoint");
+
+    pager.commit().unwrap();
+    pager.checkpoint().unwrap();
+    assert_eq!(db.len(), 4 * PAGE_SIZE);
     assert_eq!(read(&mut pager, 3), page(0));
   }
 
@@ -602,7 +675,7 @@ mod tests {
       assert_eq!(read(&mut pager, expected), page(0));
     }
     assert_eq!(pager.header().freelist_head, NO_PAGE);
-    assert_eq!(db.len(), 4 * PAGE_SIZE);
+    assert_eq!(pager.len(), 4 * PAGE_SIZE);
     assert_eq!(pager.allocate_page().unwrap(), 4);
   }
 
@@ -613,6 +686,7 @@ mod tests {
       let mut pager = with_pages(&db, 3);
       pager.free_page(1).unwrap();
       pager.free_page(2).unwrap();
+      pager.commit().unwrap();
     }
     let mut pager = db.open().unwrap();
     assert_eq!(pager.header().freelist_head, 2);
@@ -712,5 +786,188 @@ mod tests {
     assert_eq!(err.to_string(), "I/O error: boom");
     assert!(err.source().is_some());
     assert!(PagerError::CorruptHeader.source().is_none());
+  }
+
+  fn wal_len(db: &TempDb) -> u64 {
+    fs::metadata(Pager::wal_path(&db.0)).unwrap().len()
+  }
+
+  #[test]
+  fn uncommitted_changes_are_discarded_on_reopen() {
+    let db = TempDb::new();
+    {
+      let mut pager = db.open().unwrap();
+      let id = pager.allocate_page().unwrap();
+      pager.write_page(id, &page(0x55)).unwrap();
+      pager.set_catalog_root(id).unwrap();
+    }
+    let pager = db.open().unwrap();
+    assert_eq!(pager.num_pages(), 1);
+    assert_eq!(pager.header().page_count, 1);
+    assert_eq!(pager.header().catalog_root, NO_PAGE);
+  }
+
+  #[test]
+  fn committed_changes_survive_a_crash_without_checkpoint() {
+    let db = TempDb::new();
+    {
+      let mut pager = with_pages(&db, 2);
+      pager.write_page(1, &page(0x11)).unwrap();
+      pager.write_page(2, &page(0x22)).unwrap();
+      pager.set_catalog_root(2).unwrap();
+      pager.commit().unwrap();
+      assert_eq!(db.len(), PAGE_SIZE, "nothing was checkpointed");
+    }
+    let mut pager = db.open().unwrap();
+    assert_eq!(
+      db.len(),
+      3 * PAGE_SIZE,
+      "recovery replays the log into the file"
+    );
+    assert_eq!(pager.header().catalog_root, 2);
+    assert_eq!(read(&mut pager, 1), page(0x11));
+    assert_eq!(read(&mut pager, 2), page(0x22));
+  }
+
+  #[test]
+  fn only_the_committed_prefix_survives_a_crash() {
+    let db = TempDb::new();
+    {
+      let mut pager = with_pages(&db, 1);
+      pager.write_page(1, &page(0x11)).unwrap();
+      pager.commit().unwrap();
+
+      pager.write_page(1, &page(0x22)).unwrap();
+      let extra = pager.allocate_page().unwrap();
+      pager.write_page(extra, &page(0x33)).unwrap();
+    }
+    let mut pager = db.open().unwrap();
+    assert_eq!(pager.num_pages(), 2);
+    assert_eq!(read(&mut pager, 1), page(0x11));
+  }
+
+  #[test]
+  fn rollback_restores_header_size_and_pages() {
+    let db = TempDb::new();
+    let mut pager = with_pages(&db, 1);
+    pager.write_page(1, &page(0x11)).unwrap();
+    pager.commit().unwrap();
+
+    pager.write_page(1, &page(0x22)).unwrap();
+    let extra = pager.allocate_page().unwrap();
+    pager.set_catalog_root(extra).unwrap();
+    pager.rollback().unwrap();
+
+    assert_eq!(pager.num_pages(), 2);
+    assert_eq!(pager.len(), 2 * PAGE_SIZE);
+    assert_eq!(pager.header().page_count, 2);
+    assert_eq!(pager.header().catalog_root, NO_PAGE);
+    assert_eq!(read(&mut pager, 1), page(0x11));
+    let mut buf = page(0);
+    assert!(matches!(
+      pager.read_page(extra, &mut buf),
+      Err(PagerError::PageOutOfBounds { .. })
+    ));
+    assert_eq!(
+      pager.allocate_page().unwrap(),
+      extra,
+      "the page id is handed out again"
+    );
+  }
+
+  #[test]
+  fn rollback_undoes_free_and_reuse() {
+    let db = TempDb::new();
+    let mut pager = with_pages(&db, 2);
+    pager.free_page(1).unwrap();
+    pager.commit().unwrap();
+
+    assert_eq!(pager.allocate_page().unwrap(), 1);
+    pager.free_page(2).unwrap();
+    pager.rollback().unwrap();
+
+    assert_eq!(pager.header().freelist_head, 1);
+    assert_eq!(pager.allocate_page().unwrap(), 1);
+    assert_eq!(pager.header().freelist_head, NO_PAGE);
+  }
+
+  #[test]
+  fn commit_without_changes_logs_nothing() {
+    let db = TempDb::new();
+    let mut pager = with_pages(&db, 1);
+    pager.commit().unwrap();
+    let len = wal_len(&db);
+
+    pager.commit().unwrap();
+    assert_eq!(wal_len(&db), len);
+
+    pager.set_catalog_root(1).unwrap();
+    pager.commit().unwrap();
+    assert!(wal_len(&db) > len);
+  }
+
+  #[test]
+  fn checkpoint_moves_committed_pages_into_the_file() {
+    let db = TempDb::new();
+    let mut pager = with_pages(&db, 2);
+    pager.write_page(2, &page(0x22)).unwrap();
+    pager.commit().unwrap();
+    pager.checkpoint().unwrap();
+
+    let bytes = fs::read(&db.0).unwrap();
+    assert_eq!(bytes.len() as u64, 3 * PAGE_SIZE);
+    assert_eq!(bytes[2 * PAGE_SIZE_USIZE..], page(0x22));
+    assert_eq!(read(&mut pager, 2), page(0x22));
+  }
+
+  #[test]
+  fn checkpoint_refuses_uncommitted_frames() {
+    let db = TempDb::new();
+    let mut pager = with_pages(&db, 1);
+    assert!(matches!(
+      pager.checkpoint(),
+      Err(PagerError::Wal(WalError::UncommittedFrames))
+    ));
+  }
+
+  #[test]
+  fn close_discards_uncommitted_work_and_empties_the_log() {
+    let db = TempDb::new();
+    {
+      let mut pager = with_pages(&db, 1);
+      pager.write_page(1, &page(0x11)).unwrap();
+      pager.commit().unwrap();
+      pager.write_page(1, &page(0x99)).unwrap();
+      pager.close().unwrap();
+    }
+    assert_eq!(db.len(), 2 * PAGE_SIZE);
+    let mut pager = db.open().unwrap();
+    assert_eq!(read(&mut pager, 1), page(0x11));
+  }
+
+  #[test]
+  fn many_commits_trigger_automatic_checkpoints() {
+    let db = TempDb::new();
+    let mut pager = with_pages(&db, 1);
+    for i in 0..1200u32 {
+      pager.write_page(1, &page(i as u8)).unwrap();
+      pager.commit().unwrap();
+    }
+    assert!(
+      db.len() > PAGE_SIZE,
+      "the log must have been checkpointed into the file"
+    );
+    assert!(
+      wal_len(&db) < 1100 * (PAGE_SIZE + 24),
+      "the log must not grow without bound"
+    );
+    assert_eq!(read(&mut pager, 1), page(1199u32 as u8));
+  }
+
+  #[test]
+  fn wal_errors_are_wrapped() {
+    let err = PagerError::from(WalError::Poisoned);
+    assert_eq!(err.to_string(), "WAL error: WAL is in a poisoned state");
+    assert!(err.source().is_some());
   }
 }
