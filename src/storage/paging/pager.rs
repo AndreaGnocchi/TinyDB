@@ -6,7 +6,7 @@ const PAGE_SIZE: u64 = 4096;
 pub const PAGE_SIZE_USIZE: usize = PAGE_SIZE as usize;
 
 const HEADER_MAGIC: &[u8; 8] = b"TINYDB00";
-const HEADER_VERSION: u32 = 1;
+pub const HEADER_VERSION: u32 = 1;
 const HEADER_LEN: usize = 8 + 4 + 4 + 8 + 8 + 8; // 40 bytes
 pub const NO_PAGE: u64 = 0;
 

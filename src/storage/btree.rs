@@ -389,6 +389,10 @@ impl BTree {
   }
 
   fn finish<T>(pool: &mut BufferPool, result: Result<T>) -> Result<T> {
+    if pool.in_txn {
+      return result;
+    }
+    
     let result = result.and_then(|value| {
       pool.commit()?;
       Ok(value)
@@ -1524,5 +1528,30 @@ mod tests {
     let mut pool = db.open();
     let tree = BTree::open_or_create_catalog(&mut pool).unwrap();
     assert_eq!(tree.check(&mut pool).unwrap().entries, 300);
+  }
+  
+  #[test]
+  fn begin_inserts_and_rollback_leaves_tree_as_it_was() {
+    let db = TempDb::new();
+    let mut pool = db.open();
+    let mut tree = BTree::open_or_create_catalog(&mut pool).unwrap();
+
+    for i in 0..50 {
+      tree.insert(&mut pool, &key(i), &[5; 150]).unwrap();
+    }
+    let root_before = tree.root();
+    let stats_before = tree.check(&mut pool).unwrap();
+
+    pool.begin().unwrap();
+    for i in 100..250 {
+      tree.insert(&mut pool, &key(i), &[9; 150]).unwrap();
+    }
+    assert!(tree.check(&mut pool).unwrap().entries > stats_before.entries);
+
+    pool.rollback().unwrap();
+    tree.root = pool.header().catalog_root;
+
+    assert_eq!(tree.root(), root_before);
+    assert_eq!(tree.check(&mut pool).unwrap(), stats_before);
   }
 }

@@ -9,6 +9,7 @@ pub enum PoolError {
   PagePinned { page_id: u64 },
   NotResident { page_id: u64 },
   NotPinned { page_id: u64 },
+  TransactionActive
 }
 
 pub type Result<T> = std::result::Result<T, PoolError>;
@@ -21,6 +22,7 @@ impl fmt::Display for PoolError {
       PoolError::PagePinned { page_id } => write!(f, "page {page_id} is currently pinned"),
       PoolError::NotResident { page_id } => write!(f, "page {page_id} is not in buffer pool"),
       PoolError::NotPinned { page_id } => write!(f, "page {page_id} is not pinned"),
+      PoolError::TransactionActive => write!(f, "a transaction is already active"),
     }
   }
 }
@@ -67,6 +69,7 @@ pub struct BufferPool {
   pub page_table: HashMap<u64, usize>,
   pub free_list: Vec<usize>,
   pub clock_hand: usize,
+  pub in_txn: bool,
 }
 
 impl Drop for BufferPool {
@@ -88,6 +91,7 @@ impl BufferPool {
       page_table: HashMap::with_capacity(capacity),
       free_list,
       clock_hand: 0,
+      in_txn: false,
     }
   }
 
@@ -298,7 +302,8 @@ impl BufferPool {
   pub fn commit(&mut self) -> Result<()> {
     self.flush_all()?;
     self.pager.commit()?;
-
+    self.in_txn = false;
+    
     Ok(())
   }
 
@@ -313,18 +318,23 @@ impl BufferPool {
     }
     self.free_list = (0..self.frames.len()).rev().collect();
     self.clock_hand = 0;
-
+    self.in_txn = false;
     self.pager.rollback()?;
 
     Ok(())
   }
 
   pub fn close(&mut self) -> Result<()> {
+    if self.in_txn {
+      self.rollback()?;
+    }
+    
     for f in &self.frames {
       if f.pin_count > 0 {
         return Err(PoolError::PagePinned { page_id: f.page_id });
       }
     }
+    
     self.commit()
   }
 
@@ -350,11 +360,22 @@ impl BufferPool {
 
     Ok(id)
   }
+
+  pub fn begin(&mut self) -> Result<()> {
+    if self.in_txn {
+      return Err(PoolError::TransactionActive);
+    }
+    self.in_txn = true;
+    
+    Ok(())
+  }
 }
 
 #[cfg(test)]
 mod tests {
-  use std::{ collections::BTreeMap, path::PathBuf, sync::atomic::{AtomicU64, Ordering}};
+  use std::{collections::BTreeMap, path::PathBuf, sync::atomic::{AtomicU64, Ordering}};
+
+  use crate::storage::paging::pager::HEADER_VERSION;
 
   use super::*;
 
@@ -1134,5 +1155,168 @@ mod tests {
         );
       }
     }
+  }
+
+  #[test]
+  fn ops_after_begin_are_invisible_on_crash_until_commit() {
+    let db = TempDb::new();
+
+    let (p1, p2) = {
+      let mut pool = db.pool(4);
+      let base = new_filled(&mut pool, 10);
+      pool.set_catalog_root(base).unwrap();
+      pool.commit().unwrap();
+
+      pool.begin().unwrap();
+      assert!(pool.in_txn);
+      let a = new_filled(&mut pool, 20);
+      let b = new_filled(&mut pool, 30);
+      pool.set_catalog_root(b).unwrap();
+
+      std::mem::forget(pool);
+      (a, b)
+    };
+
+    {
+      let mut pool = db.pool(4);
+      assert!(!pool.in_txn);
+      assert_eq!(pool.header().catalog_root, 1);
+      assert!(matches!(
+        pool.read_page(p1, &mut page(0)),
+        Err(PoolError::Pager(PagerError::PageOutOfBounds { .. }))
+      ));
+      assert!(matches!(
+        pool.read_page(p2, &mut page(0)),
+        Err(PoolError::Pager(PagerError::PageOutOfBounds { .. }))
+      ));
+    }
+
+    let (p1, p2) = {
+      let mut pool = db.pool(4);
+      pool.begin().unwrap();
+      let a = new_filled(&mut pool, 20);
+      let b = new_filled(&mut pool, 30);
+      pool.set_catalog_root(b).unwrap();
+      pool.commit().unwrap();
+
+      std::mem::forget(pool);
+      (a, b)
+    };
+
+    {
+      let mut pool = db.pool(4);
+      assert_eq!(pool.header().catalog_root, p2);
+      assert!(is_filled(&read(&mut pool, 1), 10));
+      assert!(is_filled(&read(&mut pool, p1), 20));
+      assert!(is_filled(&read(&mut pool, p2), 30));
+    }
+  }
+
+  #[test]
+  fn begin_inserts_and_rollback_restores_state() {
+    let db = TempDb::new();
+    let mut pool = db.pool(4);
+
+    let initial_root = new_filled(&mut pool, 1);
+    let initial_page = new_filled(&mut pool, 2);
+    pool.set_catalog_root(initial_root).unwrap();
+    pool.commit().unwrap();
+    let pages_before = pool.num_pages();
+
+    pool.begin().unwrap();
+    let ins1 = new_filled(&mut pool, 11);
+    let ins2 = new_filled(&mut pool, 22);
+    let ins3 = new_filled(&mut pool, 33);
+    pool.set_catalog_root(ins3).unwrap();
+    assert!(is_filled(&read(&mut pool, ins1), 11));
+    assert!(is_filled(&read(&mut pool, ins2), 22));
+    assert!(is_filled(&read(&mut pool, ins3), 33));
+
+    pool.rollback().unwrap();
+    assert_consistent(&pool);
+    assert_eq!(pool.num_pages(), pages_before);
+    assert_eq!(pool.header().catalog_root, initial_root);
+    assert!(is_filled(&read(&mut pool, initial_root), 1));
+    assert!(is_filled(&read(&mut pool, initial_page), 2));
+    for id in [ins1, ins2, ins3] {
+      assert!(matches!(
+        pool.read_page(id, &mut page(0)),
+        Err(PoolError::Pager(PagerError::PageOutOfBounds { .. }))
+      ));
+    }
+  }
+
+  #[test]
+  fn second_begin_returns_transaction_active() {
+    let db = TempDb::new();
+    let mut pool = db.pool(4);
+
+    pool.begin().unwrap();
+    assert!(matches!(pool.begin(), Err(PoolError::TransactionActive)));
+  }
+
+  #[test]
+  fn failed_op_in_transaction_keeps_txn_open_and_rollback_recovers() {
+    let db = TempDb::new();
+    let mut pool = db.pool(4);
+
+    let baseline = new_filled(&mut pool, 42);
+    pool.set_catalog_root(baseline).unwrap();
+    pool.commit().unwrap();
+    let pages_before = pool.num_pages();
+
+    pool.begin().unwrap();
+    let staged = new_filled(&mut pool, 99);
+
+    pool.pager.header.version = 99;
+    let err = pool.set_catalog_root(staged);
+    assert!(err.is_err(), "expected operation to fail with invalid header version");
+
+    assert!(pool.in_txn);
+    assert!(matches!(pool.begin(), Err(PoolError::TransactionActive)));
+
+    pool.pager.header.version = HEADER_VERSION;
+    pool.rollback().unwrap();
+
+    assert_consistent(&pool);
+    assert_eq!(pool.num_pages(), pages_before);
+    assert_eq!(pool.header().catalog_root, baseline);
+    assert!(is_filled(&read(&mut pool, baseline), 42));
+    assert!(matches!(
+      pool.read_page(staged, &mut page(0)),
+      Err(PoolError::Pager(PagerError::PageOutOfBounds { .. }))
+    ));
+
+    pool.begin().unwrap();
+    let recovered = new_filled(&mut pool, 77);
+    pool.commit().unwrap();
+    assert!(is_filled(&read(&mut pool, recovered), 77));
+  }
+
+  #[test]
+  fn close_rolls_back_open_transaction() {
+    let db = TempDb::new();
+
+    let staged = {
+      let mut pool = db.pool(4);
+      let base = new_filled(&mut pool, 10);
+      pool.set_catalog_root(base).unwrap();
+      pool.commit().unwrap();
+
+      pool.begin().unwrap();
+      let staged = new_filled(&mut pool, 20);
+
+      pool.close().unwrap();
+      assert!(!pool.in_txn);
+      staged
+    };
+
+    let mut pool = db.pool(4);
+    assert_eq!(pool.header().catalog_root, 1);
+    assert!(is_filled(&read(&mut pool, 1), 10));
+    assert!(matches!(
+      pool.read_page(staged, &mut page(0)),
+      Err(PoolError::Pager(PagerError::PageOutOfBounds { .. }))
+    ));
   }
 }
