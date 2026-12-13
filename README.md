@@ -12,7 +12,7 @@ A small SQL database written from scratch in Rust.
 
 ## Status
 
-Early development. Nothing usable yet.
+Storage engine done (single-threaded): pager, buffer pool, B+Tree, WAL, transactions. Next: table layer, SQL parser, TCP.
 
 ## Documentation
 
