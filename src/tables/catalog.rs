@@ -141,7 +141,7 @@ impl TableEntry {
   }
 }
 
-fn with_txn<T, F>(pool: &mut BufferPool, f: F) -> Result<T>
+pub(crate) fn with_txn<T, F>(pool: &mut BufferPool, f: F) -> Result<T>
 where
   F: FnOnce(&mut BufferPool) -> Result<T> {
   let owned_txn = if !pool.in_txn {

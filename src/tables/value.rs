@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{error::Error, fmt};
 
 use crate::storage::btree::{MAX_KEY_LEN, MAX_VALUE_LEN};
 
@@ -49,6 +49,8 @@ impl fmt::Display for ValueError {
     }
   }
 }
+
+impl Error for ValueError {}
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum DataType {

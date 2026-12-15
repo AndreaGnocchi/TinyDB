@@ -1,3 +1,4 @@
 pub mod catalog;
-pub mod value;
 pub mod schema;
+pub mod table;
+pub mod value;
