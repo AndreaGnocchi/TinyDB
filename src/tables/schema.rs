@@ -1,10 +1,10 @@
-use std::{collections::HashSet, fmt};
+use std::{collections::HashSet, error::Error, fmt};
 
 use crate::{storage::btree::MAX_VALUE_LEN, tables::value::DataType};
 
 const MAX_COLUMNS: usize = 128;
-const MAX_NAME_LEN: usize = 64;
-const ROOT_PAGE_LEN: usize = 8;
+pub const MAX_NAME_LEN: usize = 64;
+pub const ROOT_PAGE_LEN: usize = 8;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SchemaError {
@@ -53,6 +53,8 @@ impl fmt::Display for SchemaError {
     }
   }
 }
+
+impl Error for SchemaError {}
 
 pub type Result<T> = std::result::Result<T, SchemaError>;
 
