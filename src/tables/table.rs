@@ -111,11 +111,13 @@ fn encode_bound(bound: Bound<&Value>, pk_ty: crate::tables::value::DataType) -> 
   }
 }
 
+type KeyBounds = (Bound<Vec<u8>>, Bound<Vec<u8>>);
+
 fn encode_bounds(
   start: Bound<&Value>,
   end: Bound<&Value>,
   pk_ty: crate::tables::value::DataType,
-) -> Result<(Bound<Vec<u8>>, Bound<Vec<u8>>)> {
+) -> Result<KeyBounds> {
   Ok((encode_bound(start, pk_ty)?, encode_bound(end, pk_ty)?))
 }
 
