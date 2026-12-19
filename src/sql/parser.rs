@@ -1,6 +1,6 @@
 use std::{error::Error, fmt};
 
-use crate::{sql::{ast::{Assignment, BinaryOp, ColumnDef, CreateTableStmt, DeleteStmt, DropTableStmt, Expr, InsertStmt, JoinClause, JoinType, OrderByItem, SelectItem, SelectStmt, Statement, TableRef, UnaryOp, UpdateStmt}, lexer::{LexError, Lexer, SpannedToken, Token}}, tables::value::{DataType, Value}};
+use crate::{sql::{ast::{Assignment, BinaryOp, CreateTableStmt, DeleteStmt, DropTableStmt, Expr, InsertStmt, JoinClause, JoinType, OrderByItem, SelectItem, SelectStmt, Statement, TableRef, UnaryOp, UpdateStmt}, lexer::{LexError, Lexer, SpannedToken, Token}}, tables::{schema::Column, value::{DataType, Value}}};
 
 const MAX_DEPTH: usize = 100;
 
@@ -182,9 +182,9 @@ impl Parser {
     })
   }
   
-  fn parse_column_def(&mut self) -> Result<ColumnDef> {
+  fn parse_column_def(&mut self) -> Result<Column> {
     let name = self.expect_ident("column name")?;
-    let data_type = self.parse_data_type()?;
+    let ty = self.parse_data_type()?;
     let primary_key = if self.consume(&Token::Primary).is_some() {
       self.expect_token(&Token::Key, "'KEY'")?;
       true
@@ -192,9 +192,9 @@ impl Parser {
       false
     };
     
-    Ok(ColumnDef {
+    Ok(Column {
       name,
-      data_type,
+      ty,
       primary_key,
     })
   }
@@ -1052,10 +1052,10 @@ mod tests {
         if_not_exists: false,
         table: "users".into(),
         columns: vec![
-          ColumnDef { name: "id".into(), data_type: DataType::Int, primary_key: true },
-          ColumnDef { name: "name".into(), data_type: DataType::Text, primary_key: false },
-          ColumnDef { name: "score".into(), data_type: DataType::Float, primary_key: false },
-          ColumnDef { name: "ok".into(), data_type: DataType::Bool, primary_key: false },
+          Column { name: "id".into(), ty: DataType::Int, primary_key: true },
+          Column { name: "name".into(), ty: DataType::Text, primary_key: false },
+          Column { name: "score".into(), ty: DataType::Float, primary_key: false },
+          Column { name: "ok".into(), ty: DataType::Bool, primary_key: false },
         ],
       })
     );
@@ -1066,8 +1066,8 @@ mod tests {
     let Statement::CreateTable(c) = parse_one("CREATE TABLE t (a INTEGER, b BOOLEAN)") else {
       panic!("expected CREATE TABLE");
     };
-    assert_eq!(c.columns[0].data_type, DataType::Int);
-    assert_eq!(c.columns[1].data_type, DataType::Bool);
+    assert_eq!(c.columns[0].ty, DataType::Int);
+    assert_eq!(c.columns[1].ty, DataType::Bool);
   }
  
   #[test]

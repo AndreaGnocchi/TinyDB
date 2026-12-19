@@ -95,6 +95,10 @@ impl BufferPool {
     }
   }
 
+  pub fn in_transaction(&self) -> bool {
+    self.in_txn
+  }
+  
   fn check_page_id(&self, page_id: u64) -> Result<()> {
     if page_id == NO_PAGE {
       return Err(PoolError::Pager(PagerError::ReservedPageZero));

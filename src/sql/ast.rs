@@ -1,4 +1,4 @@
-use crate::tables::value::{DataType, Value};
+use crate::tables::{schema::Column, value::Value};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
@@ -17,14 +17,7 @@ pub enum Statement {
 pub struct CreateTableStmt {
   pub if_not_exists: bool,
   pub table: String,
-  pub columns: Vec<ColumnDef>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ColumnDef {
-  pub name: String,
-  pub data_type: DataType,
-  pub primary_key: bool,
+  pub columns: Vec<Column>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

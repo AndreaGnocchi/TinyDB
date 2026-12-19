@@ -216,11 +216,10 @@ pub enum BoundExpr {
 pub fn bind_expr(expr: &Expr, scope: &Scope) -> Result<BoundExpr> {
   match expr {
     Expr::Literal(v) => {
-      if let Value::Float(f) = v {
-        if !f.is_finite() {
-          return Err(EvalError::FloatOverflow);
-        }
+      if let Value::Float(f) = v && !f.is_finite() {
+        return Err(EvalError::FloatOverflow);
       }
+      
       Ok(BoundExpr::Literal(v.clone()))
     }
     Expr::ColumnRef { table, column } => {
